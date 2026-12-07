@@ -16,7 +16,7 @@ npm link   # optional: use the CLI globally from this checkout
 
 | Command                | Description                   |
 | ---------------------- | ----------------------------- |
-| `npm run dev`          | Run the CLI with `ts-node`    |
+| `npm run dev`          | Run the CLI with `tsx`        |
 | `npm run build`        | Compile TypeScript to `dist/` |
 | `npm test`             | Run the test suite (Vitest)   |
 | `npm run test:watch`   | Tests in watch mode           |
