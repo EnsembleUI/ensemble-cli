@@ -8,10 +8,10 @@
   "scripts": {
     "build": "tsc && node scripts/inject-env.mjs && chmod +x dist/index.js",
     "inject-env": "node scripts/inject-env.mjs",
-    "dev": "ts-node src/index.ts",
+    "dev": "tsx src/index.ts",
     "start": "node dist/index.js",
-    "lint": "eslint src tests --ext .ts",
-    "lint:fix": "eslint src tests --ext .ts --fix",
+    "lint": "oxlint src tests",
+    "lint:fix": "oxlint --fix src tests",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "test": "vitest run",
@@ -45,15 +45,12 @@
   "devDependencies": {
     "@types/node": "^24",
     "@types/prompts": "^2.4.9",
-    "@typescript-eslint/eslint-plugin": "^8.15.0",
-    "@typescript-eslint/parser": "^8.15.0",
     "dotenv": "^17.3.1",
-    "eslint": "^8.57.0",
-    "eslint-config-prettier": "^9.1.0",
     "husky": "^9.0.0",
+    "oxlint": "^1.97.0",
     "prettier": "3.9.1",
-    "ts-node": "^10.9.2",
-    "typescript": "^5.6.3",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2",
     "vitest": "^3.2.4"
   },
   "engines": {
