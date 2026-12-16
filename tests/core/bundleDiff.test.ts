@@ -55,6 +55,36 @@ describe('computeBundleDiff', () => {
     expect(diff.assets.new[0]).toMatchObject({ fileName: 'new.png' });
   });
 
+  it('detects an asset whose content changed under the same fileName', () => {
+    const cloudApp = {
+      id: 'app1',
+      name: 'App',
+      assets: [{ ...asset('a1', 'logo.png', ''), md5: 'old' }],
+    };
+    const localApp = {
+      id: 'app1',
+      name: 'App',
+      assets: [{ ...asset('asset:logo.png', 'logo.png', ''), md5: 'new' }],
+    };
+    const diff = computeBundleDiff({ ...localApp }, cloudApp, localApp);
+    expect(diff.assets.new).toHaveLength(0);
+    expect(diff.assets.changed).toHaveLength(1);
+    expect(diff.assets.changed[0]).toMatchObject({ id: 'a1', fileName: 'logo.png' });
+    expect(diff.assets.changed[0].isArchived).toBeUndefined();
+  });
+
+  it('treats an asset as unchanged when either hash is unknown', () => {
+    const cloudApp = { id: 'app1', name: 'App', assets: [asset('a1', 'logo.png', '')] };
+    const localApp = {
+      id: 'app1',
+      name: 'App',
+      assets: [{ ...asset('asset:logo.png', 'logo.png', ''), md5: 'new' }],
+    };
+    const diff = computeBundleDiff({ ...localApp }, cloudApp, localApp);
+    expect(diff.assets.new).toHaveLength(0);
+    expect(diff.assets.changed).toHaveLength(0);
+  });
+
   it('detects assets deleted locally as archive changes', () => {
     const cloudApp = {
       id: 'app1',
