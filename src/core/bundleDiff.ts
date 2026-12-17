@@ -134,18 +134,27 @@ function diffAssets(
   const cloudActiveByFile = new Map(cloudActive.map((asset) => [asset.fileName, asset]));
 
   const newItems: ArtifactWithContent[] = [];
+  const changedItems: ArtifactWithContent[] = [];
   for (const local of localAssets ?? []) {
-    if (!cloudActiveByFile.has(local.fileName)) {
+    const cloud = cloudActiveByFile.get(local.fileName);
+    if (!cloud) {
       newItems.push({
         id: local.id,
         name: local.name,
         content: local.content ?? '',
         fileName: local.fileName,
       } as ArtifactWithContent);
+    } else if (local.md5 && cloud.md5 && local.md5 !== cloud.md5) {
+      // Same file name, different content: upload it again.
+      changedItems.push({
+        id: cloud.id,
+        name: cloud.name,
+        content: cloud.content ?? '',
+        fileName: cloud.fileName,
+      } as ArtifactWithContent);
     }
   }
 
-  const changedItems: ArtifactWithContent[] = [];
   for (const cloud of cloudActive) {
     if (!localByFile.has(cloud.fileName)) {
       changedItems.push({

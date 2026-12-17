@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
@@ -399,6 +400,79 @@ describe('push/pull integration (commands)', () => {
     await pushCommand({ verbose: false, yes: true });
 
     expect(uploadMock).not.toHaveBeenCalled();
+  });
+
+  describe('push with an asset whose name already exists in the cloud', () => {
+    const md5 = (bytes: number[]) =>
+      crypto.createHash('md5').update(Buffer.from(bytes)).digest('base64');
+
+    async function pushWithCloudMd5(cloudMd5: string) {
+      (cloudModuleMock.fetchCloudApp as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
+        id: 'app1',
+        name: 'App',
+        screens: [
+          {
+            id: 'screen-id-1',
+            name: 'Home',
+            content: 'home: content',
+            type: 'screen',
+            isRoot: true,
+          },
+        ] as unknown[],
+        widgets: [] as unknown[],
+        scripts: [] as unknown[],
+        translations: [] as unknown[],
+        theme: undefined,
+        assets: [
+          {
+            id: 'a1',
+            name: 'logo.png',
+            fileName: 'logo.png',
+            content: 'builds/app1/assets/logo.png',
+            type: 'asset',
+            publicUrl: 'https://cdn.example.com/logo.png?alt=media',
+          },
+        ] as unknown[],
+      });
+      const fetchMock = vi.fn(
+        async () =>
+          new Response('x', {
+            status: 206,
+            headers: { 'x-goog-hash': `crc32c=AAAAAA==, md5=${cloudMd5}` },
+          })
+      );
+      const originalFetch = globalThis.fetch;
+      globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+      await fs.writeFile(path.join(projectRoot, 'screens', 'Home.yaml'), 'home: content', 'utf8');
+      await fs.mkdir(path.join(projectRoot, 'assets'), { recursive: true });
+      await fs.writeFile(path.join(projectRoot, 'assets', 'logo.png'), Buffer.from([9, 9, 9]));
+
+      const uploadMock = assetClientMock.uploadAssetToStudio as ReturnType<typeof vi.fn>;
+      uploadMock.mockClear();
+      try {
+        await pushCommand({ verbose: false, yes: true });
+      } finally {
+        globalThis.fetch = originalFetch;
+      }
+      return { uploadMock, fetchMock };
+    }
+
+    it('re-uploads it when the content changed', async () => {
+      const { uploadMock, fetchMock } = await pushWithCloudMd5(md5([1, 2, 3]));
+
+      expect(fetchMock).toHaveBeenCalledWith('https://cdn.example.com/logo.png?alt=media', {
+        headers: { Range: 'bytes=0-0' },
+      });
+      expect(uploadMock).toHaveBeenCalledTimes(1);
+      expect(uploadMock.mock.calls[0]?.[1]).toBe('logo.png');
+    });
+
+    it('skips it when the content is the same', async () => {
+      const { uploadMock } = await pushWithCloudMd5(md5([9, 9, 9]));
+
+      expect(uploadMock).not.toHaveBeenCalled();
+    });
   });
 
   it('pull without --yes in non-interactive mode refuses to run', async () => {

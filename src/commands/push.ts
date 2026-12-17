@@ -21,6 +21,7 @@ import { getValidAuthSession } from '../auth/session.js';
 import { withSpinner } from '../lib/spinner.js';
 import { createFirestoreDebugOptions, writeVerboseJson } from '../core/debugFiles.js';
 import { computePushPlan, type PushSummary, type PushCounts } from '../core/sync.js';
+import { withAssetHashes } from '../core/assetHashes.js';
 import { buildAndWriteManifest } from '../core/manifest.js';
 import { prepareEnvPushState } from '../core/envSync.js';
 import { writeEnvFile } from '../core/envConfig.js';
@@ -289,12 +290,14 @@ export async function pushCommand(options: PushOptions = {}): Promise<void> {
       email: session.email,
       id: session.userId,
     };
+    // Hash assets present on both sides so a changed file with the same name is re-uploaded.
+    const hashed = await withAssetHashes(root, localApp.assets, cloudApp.assets);
     const plan = computePushPlan({
       appId,
       appName,
       environment: appKey,
-      localApp,
-      cloudApp,
+      localApp: { ...localApp, assets: hashed.localAssets },
+      cloudApp: { ...cloudApp, assets: hashed.cloudAssets },
       enabledByProp,
       updatedBy,
     });
@@ -337,7 +340,10 @@ export async function pushCommand(options: PushOptions = {}): Promise<void> {
 
     const summary = plan.summary;
     const yamlChangeTotal = yamlArtifactChangeTotal(summary);
-    const assetsToUpload = plan.diff.assets.new
+    const assetsToUpload = [
+      ...plan.diff.assets.new,
+      ...plan.diff.assets.changed.filter((item) => item.isArchived !== true),
+    ]
       .map((item) => (item as { fileName?: string }).fileName)
       .filter((fn): fn is string => typeof fn === 'string' && fn.length > 0);
     const assetsToArchive = plan.diff.assets.changed.filter((item) => item.isArchived === true);

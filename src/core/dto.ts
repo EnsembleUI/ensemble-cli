@@ -130,6 +130,8 @@ export type AssetDTO = EnsembleDocument & {
   readonly fileName: string;
   readonly publicUrl?: string;
   readonly copyText?: string;
+  /** Base64 MD5 of the file content, when known (see withAssetHashes). */
+  readonly md5?: string;
 };
 
 export type FontDTO = EnsembleDocument & {
