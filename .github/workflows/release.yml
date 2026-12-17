@@ -1,4 +1,4 @@
-name: Release (bump version, tag, publish)
+name: Release (PR, approve, publish)
 
 on:
   workflow_dispatch:
@@ -12,20 +12,33 @@ on:
           - patch
           - minor
           - major
+  pull_request:
+    branches: [main]
+    types: [closed]
+
+permissions: {}
 
 jobs:
-  release:
+  prepare-release:
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
-
     permissions:
       contents: write
-      packages: write
-      id-token: write
-
+      pull-requests: write
+    concurrency:
+      group: release-preparation
+      cancel-in-progress: false
     steps:
-      - name: Checkout repository
+      - name: Require the default branch
+        if: github.ref != 'refs/heads/main'
+        run: |
+          echo "Start releases from main." >&2
+          exit 1
+
+      - name: Check out main
         uses: actions/checkout@v4
         with:
+          ref: main
           fetch-depth: 0
 
       - name: Set up Node.js
@@ -37,46 +50,163 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Run tests
-        run: npm test
-
-      - name: Configure git identity
+      - name: Run checks
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
+          npm run lint
+          npm run format:check
+          npm test
 
-      - name: Bump version and create tag
+      - name: Bump version without creating a tag
+        id: version
+        env:
+          BUMP: ${{ inputs.bump }}
         run: |
-          npm version "${{ inputs.bump }}" -m "chore(release): %s"
-
-      - name: Read new tag
-        id: tag
-        run: |
+          npm version "$BUMP" --no-git-tag-version --ignore-scripts
           VERSION=$(node -p "require('./package.json').version")
-          echo "name=v$VERSION" >> "$GITHUB_OUTPUT"
+          echo "value=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "branch=release/v$VERSION" >> "$GITHUB_OUTPUT"
 
-      - name: Push commit and tags
-        run: git push --follow-tags
-
-      - name: Build CLI (create dist/)
+      - name: Build release package
         run: npm run build
         env:
           ENSEMBLE_FIREBASE_API_KEY: ${{ secrets.ENSEMBLE_FIREBASE_API_KEY }}
 
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+      - name: Create release pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_BRANCH: ${{ steps.version.outputs.branch }}
+          RELEASE_VERSION: ${{ steps.version.outputs.value }}
+        run: |
+          if git ls-remote --exit-code --heads origin "$RELEASE_BRANCH" >/dev/null 2>&1; then
+            echo "Branch $RELEASE_BRANCH already exists. Check its pull request before starting another release." >&2
+            exit 1
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add package.json package-lock.json
+          git commit -m "chore(release): v$RELEASE_VERSION"
+          git push origin "HEAD:refs/heads/$RELEASE_BRANCH"
+
+          gh pr create \
+            --base main \
+            --head "$RELEASE_BRANCH" \
+            --title "chore(release): v$RELEASE_VERSION" \
+            --body "Automated release version bump to v$RELEASE_VERSION. Checks and build passed in the [workflow run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID) that opened this PR. Review and merge this PR to publish the release."
+
+  publish-release:
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.merged == true &&
+      startsWith(github.event.pull_request.head.ref, 'release/v') &&
+      github.event.pull_request.user.login == 'github-actions[bot]'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+      pull-requests: read
+      id-token: write
+    concurrency:
+      group: publish-release
+      cancel-in-progress: false
+    steps:
+      - name: Verify release PR only changes version files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          gh api "repos/$REPOSITORY/pulls/$PR_NUMBER/files?per_page=100" \
+            | jq -e 'length == 2 and all(.[]; .filename == "package.json" or .filename == "package-lock.json")' >/dev/null || {
+              echo "Refusing to publish: release PR must only change package.json and package-lock.json." >&2
+              exit 1
+            }
+
+      - name: Check out the merged release commit
+        uses: actions/checkout@v4
         with:
-          tag_name: ${{ steps.tag.outputs.name }}
-          generate_release_notes: true
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          fetch-depth: 0
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24.22.1
+          registry-url: https://npm.pkg.github.com
+
+      - name: Read version and validate release tag
+        id: release
+        env:
+          RELEASE_BRANCH: ${{ github.event.pull_request.head.ref }}
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          TAG="v$VERSION"
+          if [ ! "$VERSION" ] || ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Package version is not a valid release version: $VERSION" >&2
+            exit 1
+          fi
+          if [ "$RELEASE_BRANCH" != "release/$TAG" ]; then
+            echo "Release branch $RELEASE_BRANCH does not match package version $TAG." >&2
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Verify only version fields changed
+        env:
+          MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+        run: |
+          BASE_SHA=$(git rev-parse "$MERGE_SHA^1")
+          git show "$BASE_SHA:package.json" | jq 'del(.version)' > /tmp/package-base.json
+          git show "$MERGE_SHA:package.json" | jq 'del(.version)' > /tmp/package-merged.json
+          git show "$BASE_SHA:package-lock.json" | jq 'del(.version, .packages[""].version)' > /tmp/lock-base.json
+          git show "$MERGE_SHA:package-lock.json" | jq 'del(.version, .packages[""].version)' > /tmp/lock-merged.json
+          diff -u /tmp/package-base.json /tmp/package-merged.json
+          diff -u /tmp/lock-base.json /tmp/lock-merged.json
+
+      - name: Install dependencies and build CLI
+        run: |
+          npm ci
+          npm run build
+        env:
+          ENSEMBLE_FIREBASE_API_KEY: ${{ secrets.ENSEMBLE_FIREBASE_API_KEY }}
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.release.outputs.tag }}
+          MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+        run: |
+          if git ls-remote --exit-code --refs origin "refs/tags/$TAG" >/dev/null 2>&1; then
+            git fetch origin "refs/tags/$TAG:refs/tags/$TAG"
+            TAG_SHA=$(git rev-parse "$TAG^{commit}")
+            if [ "$TAG_SHA" != "$MERGE_SHA" ]; then
+              echo "Tag $TAG already points to $TAG_SHA, not merged release commit $MERGE_SHA." >&2
+              exit 1
+            fi
+          fi
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --target "$MERGE_SHA" --generate-notes
+          fi
 
       - name: Publish to GitHub Packages
-        run: npm publish --registry=https://npm.pkg.github.com
         env:
+          VERSION: ${{ steps.release.outputs.version }}
           NODE_AUTH_TOKEN: ${{ secrets.GH_PACKAGES_TOKEN != '' && secrets.GH_PACKAGES_TOKEN || github.token }}
+        run: |
+          if npm view "@ensembleui/cli@$VERSION" version --registry=https://npm.pkg.github.com >/dev/null 2>&1; then
+            echo "@ensembleui/cli@$VERSION already exists on GitHub Packages; skipping."
+          else
+            npm publish --registry=https://npm.pkg.github.com
+          fi
 
       - name: Publish to npm (trusted publishing / OIDC)
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
         run: |
-          node --version
-          npm --version
           npm config set @ensembleui:registry https://registry.npmjs.org
-          npm publish --registry=https://registry.npmjs.org --provenance
+          if npm view "@ensembleui/cli@$VERSION" version --registry=https://registry.npmjs.org >/dev/null 2>&1; then
+            echo "@ensembleui/cli@$VERSION already exists on npm; skipping."
+          else
+            npm publish --registry=https://registry.npmjs.org --provenance
+          fi
