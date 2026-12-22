@@ -23,7 +23,7 @@ import {
 import { updateCommand } from './commands/update.js';
 import { enableCommand } from './commands/enable.js';
 import { testCommand } from './commands/test.js';
-import { isUpdateCommand } from './core/cliArgs.js';
+import { getTopLevelCommand, isUpdateCommand } from './core/cliArgs.js';
 import { printCliError, resolveDebugFlag } from './core/cliError.js';
 import { ui } from './core/ui.js';
 
@@ -242,6 +242,32 @@ program
     await testCommand({ project: options.project });
   });
 
+program
+  .command('analyze')
+  .description('Analyze Ensemble app definitions; --fix explicitly applies supported fixes.')
+  .option('--project <path>', 'App root (default: current directory)')
+  .option('--format <format>', 'Report format: human or json', 'human')
+  .option('--baseline <file>', 'Compare findings with a saved baseline')
+  .option('--write-baseline <file>', 'Write the current findings to a baseline file')
+  .option('--fix', 'Fix supported issues, including missing translations')
+  .action(
+    async (options: {
+      project?: string;
+      format?: string;
+      baseline?: string;
+      writeBaseline?: string;
+      fix?: boolean;
+    }) => {
+      if (options.format !== 'human' && options.format !== 'json') {
+        process.stderr.write('ensemble analyze: --format must be "human" or "json".\n');
+        process.exitCode = 2;
+        return;
+      }
+      const { analyzeCommand } = await import('./commands/analyze.js');
+      await analyzeCommand({ ...options, format: options.format });
+    }
+  );
+
 function checkForUpdates(): void {
   // Skip update checks in CI or when explicitly disabled.
   const ci = process.env.CI;
@@ -251,7 +277,7 @@ function checkForUpdates(): void {
   }
 
   // user is already updating; don't suggest running `ensemble update` again.
-  if (isUpdateCommand()) {
+  if (isUpdateCommand() || getTopLevelCommand(process.argv) === 'analyze') {
     return;
   }
 
