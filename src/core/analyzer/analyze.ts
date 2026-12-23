@@ -1865,18 +1865,13 @@ export async function analyzeProject(options: AnalyzeOptions): Promise<AnalyzeRe
   let fixedTranslationKeys = new Set<string>();
   let removedTranslationKeys = new Set<string>();
   if (options.fix) {
-    const fixed = await fixMissingTranslations(
-      root,
-      files,
-      resources,
-      references,
-      unusedWidgetsRemoved
-    );
+    const fixed = await fixMissingTranslations(root, files, resources, references);
     fixedTranslationKeys = fixed.keys;
     removedTranslationKeys = fixed.removedKeys;
     if (
       fixed.count ||
       fixed.removedKeys.size ||
+      fixed.translationFailures ||
       invalidJavaScriptEscapeFix.count ||
       unusedWidgetsRemoved ||
       unusedScreensRemoved ||
@@ -1894,6 +1889,7 @@ export async function analyzeProject(options: AnalyzeOptions): Promise<AnalyzeRe
         ...(unusedScreensRemoved ? { unusedScreensRemoved } : {}),
         ...(fixed.removedKeys.size ? { unusedTranslationKeysRemoved: fixed.removedKeys.size } : {}),
         ...(fixed.usedBingFallback ? { usedBingFallback: true } : {}),
+        ...(fixed.translationFailures ? { translationFailures: fixed.translationFailures } : {}),
       };
     }
   }
@@ -2534,14 +2530,14 @@ async function fixMissingTranslations(
   root: string,
   files: ParsedSource[],
   resources: Resource[],
-  references: Ref[],
-  unusedWidgetsRemoved = 0
+  references: Ref[]
 ): Promise<{
   count: number;
   keys: Set<string>;
   items: TranslationFixItem[];
   removedKeys: Set<string>;
   usedBingFallback: boolean;
+  translationFailures?: number;
 }> {
   const manifest = files.find((file) => file.path === '.manifest.json')?.value as
     Record<string, unknown> | undefined;
@@ -2655,14 +2651,21 @@ async function fixMissingTranslations(
     process.env.all_proxy?.trim() ||
     process.env.HTTP_PROXY?.trim() ||
     process.env.http_proxy?.trim();
-  const googleProxyDispatcher = proxyUrl
-    ? new (await import('undici')).ProxyAgent(proxyUrl)
-    : undefined;
-  const bingProxyAgent = proxyUrl
-    ? new (await import('https-proxy-agent')).HttpsProxyAgent(proxyUrl)
-    : undefined;
-  const translateModule = await import('google-translate-api-x');
-  const translate = translateModule.default as unknown as (
+  let googleProxyDispatcher: InstanceType<typeof import('undici').ProxyAgent> | undefined;
+  let bingProxyAgent: InstanceType<typeof import('https-proxy-agent').HttpsProxyAgent> | undefined;
+  if (proxyUrl) {
+    try {
+      const [{ ProxyAgent }, { HttpsProxyAgent }] = await Promise.all([
+        import('undici'),
+        import('https-proxy-agent'),
+      ]);
+      googleProxyDispatcher = new ProxyAgent(proxyUrl);
+      bingProxyAgent = new HttpsProxyAgent(proxyUrl);
+    } catch {
+      // A bad proxy configuration should skip translation, not abort analysis.
+    }
+  }
+  type GoogleTranslate = (
     texts: string[],
     options: {
       from: string;
@@ -2671,17 +2674,24 @@ async function fixMissingTranslations(
       rejectOnPartialFail: true;
     }
   ) => Promise<Array<{ text: string }>>;
+  let translate: GoogleTranslate | undefined;
+  try {
+    const translateModule = await import('google-translate-api-x');
+    translate = translateModule.default as unknown as GoogleTranslate;
+  } catch {
+    // Google Translate is optional at runtime; Bing remains available as fallback.
+  }
   const byLocale = new Map<string, typeof todo>();
   for (const item of todo) byLocale.set(item.locale, [...(byLocale.get(item.locale) ?? []), item]);
-  let googleAvailable = true;
-  let googleFailure = '';
+  let googleAvailable = Boolean(translate);
   let usedBingFallback = false;
+  let translationFailures = 0;
   for (const [locale, items] of byLocale) {
     for (let index = 0; index < items.length; index += 50) {
       const chunk = items.slice(index, index + 50);
       if (googleAvailable) {
         try {
-          const responses = await translate(
+          const responses = await translate!(
             chunk.map((item) => item.text),
             {
               from: sourceLocale,
@@ -2693,18 +2703,22 @@ async function fixMissingTranslations(
                 : {}),
             }
           );
+          if (
+            responses.length !== chunk.length ||
+            responses.some((response) => typeof response?.text !== 'string' || !response.text)
+          )
+            throw new Error(
+              `Google Translate returned an incomplete batch for locale "${locale}".`
+            );
           responses.forEach((response, responseIndex) => {
-            if (typeof response?.text !== 'string' || response.text.length === 0)
-              throw new Error(`Google Translate returned no translation for locale "${locale}".`);
             translated.set(`${locale}:${chunk[responseIndex]!.key}`, {
               text: response.text,
               provider: 'google',
             });
           });
           continue;
-        } catch (error) {
+        } catch {
           googleAvailable = false;
-          googleFailure = error instanceof Error ? error.message : String(error);
         }
       }
 
@@ -2722,21 +2736,14 @@ async function fixMissingTranslations(
           });
         });
         usedBingFallback = true;
-      } catch (error) {
-        const bingFailure = error instanceof Error ? error.message : String(error);
-        await Promise.all([
-          googleProxyDispatcher?.close(),
-          bingProxyAgent ? Promise.resolve(bingProxyAgent.destroy()) : undefined,
-        ]);
-        throw new Error(
-          `Google Translate failed${googleFailure ? ` (${googleFailure})` : ''}; Bing Translator fallback failed for locale "${locale}" (${chunk.length} key${chunk.length === 1 ? '' : 's'}): ${bingFailure}. Check internet access and firewall settings. If your network requires a proxy, set HTTPS_PROXY (or HTTP_PROXY) to its URL, then retry. No new translations were written.${removedKeys.size ? ` ${removedKeys.size} unused key${removedKeys.size === 1 ? '' : 's'} were removed before the request.` : ''}${unusedWidgetsRemoved ? ` ${unusedWidgetsRemoved} unused widget file${unusedWidgetsRemoved === 1 ? '' : 's'} were removed before the request.` : ''}`
-        );
+      } catch {
+        translationFailures += chunk.length;
       }
     }
   }
-  await Promise.all([
-    googleProxyDispatcher?.close(),
-    bingProxyAgent ? Promise.resolve(bingProxyAgent.destroy()) : undefined,
+  await Promise.allSettled([
+    (async () => googleProxyDispatcher?.close())(),
+    (async () => bingProxyAgent?.destroy())(),
   ]);
   const written = new Map<Resource, TranslationFixItem[]>();
   const additions = new Map<Resource, TranslationAddition>();
@@ -2787,6 +2794,7 @@ async function fixMissingTranslations(
     items,
     removedKeys,
     usedBingFallback,
+    ...(translationFailures ? { translationFailures } : {}),
   };
 }
 

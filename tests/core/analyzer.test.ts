@@ -472,6 +472,29 @@ API:
     ).toBe(false);
   });
 
+  it('continues analysis when both translation providers fail', async () => {
+    const root = await makeProject();
+    await write(
+      root,
+      '.manifest.json',
+      JSON.stringify({ languages: ['en', 'nl'], defaultLanguage: 'en' })
+    );
+    await write(root, 'screens/Home.yaml', 'View:\n  body:\n    Text:\n      text: r@welcome\n');
+    await write(root, 'translations/en.yaml', 'welcome: Welcome\n');
+    await write(root, 'translations/nl.yaml', '{}\n');
+    translateMock.mockRejectedValue(new Error('Google temporarily unavailable'));
+    bingTranslateMock.mockRejectedValue(new Error('Bing temporarily unavailable'));
+
+    const result = await analyzeProject({ project: root, fix: true });
+
+    expect(result.exitCode).not.toBe(2);
+    expect(result.fixesApplied?.translationFailures).toBe(1);
+    expect(result.report.findings.some((finding) => finding.ruleId === 'translation/missing')).toBe(
+      true
+    );
+    expect(await fs.readFile(path.join(root, 'translations/nl.yaml'), 'utf8')).toBe('{}\n');
+  });
+
   it('removes unused translation keys before considering locale gaps', async () => {
     const root = await makeProject();
     await write(

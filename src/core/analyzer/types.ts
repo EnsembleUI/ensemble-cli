@@ -58,6 +58,7 @@ export interface AnalyzeResult {
     unusedWidgetsRemoved?: number;
     unusedScreensRemoved?: number;
     usedBingFallback?: boolean;
+    translationFailures?: number;
   };
   fixPlan?: Array<{
     action: 'consider-removing-unused-file';

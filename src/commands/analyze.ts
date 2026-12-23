@@ -62,6 +62,10 @@ export async function analyzeCommand(options: AnalyzeOptions): Promise<void> {
             ? `ensemble analyze: Google Translate was unavailable; Bing Translator fallback was used. Added ${fixesApplied.count} machine translations; review them before shipping.\n`
             : `ensemble analyze: added ${fixesApplied.count} machine translations; review them before shipping.\n`
         );
+      if (fixesApplied.translationFailures)
+        process.stderr.write(
+          `ensemble analyze: skipped ${fixesApplied.translationFailures} automatic translation${fixesApplied.translationFailures === 1 ? '' : 's'} after a provider failure; the missing-translation findings remain in the report.\n`
+        );
       if (fixesApplied.unusedTranslationKeysRemoved)
         process.stderr.write(
           `ensemble analyze: removed ${fixesApplied.unusedTranslationKeysRemoved} unused translation keys from locale files.\n`
