@@ -44,6 +44,14 @@ export async function analyzeCommand(options: AnalyzeOptions): Promise<void> {
         : await analyzeProject(options);
     const { report, exitCode, fixesApplied, fixPlan } = result;
     if (fixesApplied) {
+      if (fixesApplied.unusedJavaScriptFunctionsRemoved)
+        process.stderr.write(
+          `ensemble analyze: removed ${fixesApplied.unusedJavaScriptFunctionsRemoved} unused JavaScript functions.\n`
+        );
+      if (fixesApplied.simpleJavaScriptFixes)
+        process.stderr.write(
+          `ensemble analyze: corrected ${fixesApplied.simpleJavaScriptFixes} redundant JavaScript declarations or binding terminators.\n`
+        );
       if (fixesApplied.unusedInputsRemoved)
         process.stderr.write(
           `ensemble analyze: removed ${fixesApplied.unusedInputsRemoved} unused API input declaration or call argument${fixesApplied.unusedInputsRemoved === 1 ? '' : 's'}.\n`

@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { LineCounter, isMap, isSeq, parseDocument, type Node, type Pair } from 'yaml';
 import type { AnalysisFinding, ParsedSource } from './types.js';
+import type { UnusedJavaScriptFunction } from './javascript.js';
 import {
   nodeAtPath,
   nodeLocation,
@@ -11,6 +12,36 @@ import {
   walkNodes,
   type LocatedValue,
 } from './shared.js';
+
+export async function removeUnusedJavaScriptFunctions(
+  root: string,
+  candidates: UnusedJavaScriptFunction[]
+): Promise<number> {
+  const byFile = new Map<ParsedSource, UnusedJavaScriptFunction[]>();
+  for (const candidate of candidates) {
+    const entries = byFile.get(candidate.file) ?? [];
+    entries.push(candidate);
+    byFile.set(candidate.file, entries);
+  }
+  let count = 0;
+  for (const [file, entries] of byFile) {
+    // Other fixes may have modified the file since this analysis.
+    const absolutePath = path.resolve(root, file.path);
+    if ((await fs.readFile(absolutePath, 'utf8')) !== file.content) continue;
+    let content = file.content;
+    for (const entry of entries.sort((a, b) => b.start - a.start)) {
+      const before = content.slice(0, entry.start);
+      const after = content.slice(entry.end);
+      // Preserve a statement boundary if removing the declaration could
+      // join two expressions through automatic semicolon insertion.
+      const separator = after.trimStart() && !before.trimEnd().endsWith(';') ? ';' : '';
+      content = before + separator + after;
+      count++;
+    }
+    await fs.writeFile(absolutePath, content, 'utf8');
+  }
+  return count;
+}
 
 function yamlPairLineRange(source: string, pair: Pair): { start: number; end: number } | undefined {
   const keyRange = pair.key && typeof pair.key === 'object' ? (pair.key as Node).range : undefined;
@@ -137,6 +168,13 @@ export async function removeUnusedInputs(
   }
 
   const apiUnusedInputs = new Map<string, Set<string>>();
+  const apiOwners = new Map<string, Set<string>>();
+  for (const value of values) {
+    if (value.path.length !== 2 || value.path[0]?.toLowerCase() !== 'api' || !value.key) continue;
+    const owners = apiOwners.get(normName(value.key)) ?? new Set<string>();
+    owners.add(value.file.path);
+    apiOwners.set(normName(value.key), owners);
+  }
   const removedFindingFingerprints = new Set<string>();
   let removedCount = 0;
   for (const declaration of values) {
@@ -223,6 +261,9 @@ export async function removeUnusedInputs(
     for (const callSite of callSites) {
       const call = callSite.value as Record<string, unknown> | undefined;
       if (!call || typeof call.name !== 'string') continue;
+      // Identically named APIs in different screens have independent contracts.
+      // A shared call cannot safely be rewritten without resolving its owner.
+      if ((apiOwners.get(normName(call.name))?.size ?? 0) !== 1) continue;
       const unused = apiUnusedInputs.get(normName(call.name));
       if (!unused?.size) continue;
       const callInputsPath = [...callSite.path, 'inputs'];
@@ -486,4 +527,209 @@ export async function fixInvalidJavaScriptNotEscapes(
     }
   }
   return { count, findings: removedFindings };
+}
+
+// Only remove a repeated var keyword when ESLint confirms the same binding
+// and the declaration is a single initialized declarator.
+export async function fixSimpleJavaScriptDeclarations(
+  root: string,
+  files: ParsedSource[],
+  sources: Array<{ file: ParsedSource; code: string; offset: number; context: string }>,
+  snapshots: Map<string, string>,
+  config: import('./types.js').AnalyzerConfig
+): Promise<{ count: number }> {
+  const { Linter } = await import('eslint');
+  const { embeddedSourceOffset } = await import('./shared.js');
+  const linter = new Linter();
+  const enabled = (rule: string) => {
+    const value = config.rules?.[rule];
+    return value !== false && !(typeof value === 'object' && value.enabled === false);
+  };
+  const edits = new Map<ParsedSource, Map<number, { end: number; replacement: string }>>();
+  const queue = (
+    file: ParsedSource,
+    start: number,
+    end: number,
+    expected: string,
+    replacement = ''
+  ) => {
+    if (snapshots.get(file.path) !== file.content || file.content.slice(start, end) !== expected)
+      return;
+    const changes = edits.get(file) ?? new Map<number, { end: number; replacement: string }>();
+    changes.set(start, { end, replacement });
+    edits.set(file, changes);
+  };
+  const scripts = [
+    ...files
+      .filter((file) => file.kind === 'javascript')
+      .map((file) => ({
+        file,
+        code: file.content,
+        offset: 0,
+        context: 'standalone',
+      })),
+    ...sources,
+  ];
+  for (const source of scripts) {
+    if (snapshots.get(source.file.path) !== source.file.content) continue;
+    if (source.context === 'binding') {
+      if (!enabled('binding/syntax')) continue;
+      const match = /;(?=\s*$)/.exec(source.code);
+      if (!match) continue;
+      const expression = source.code.slice(0, match.index);
+      const errors = linter.verify('void (' + expression + '\n)', {
+        languageOptions: { ecmaVersion: 'latest', sourceType: 'script' },
+      });
+      if (errors.some((error) => error.fatal)) continue;
+      const before = source.code.slice(0, match.index).split(/\r?\n/);
+      const start = embeddedSourceOffset(
+        source.file,
+        source.code,
+        source.offset,
+        before.length,
+        before[before.length - 1]!.length + 1
+      );
+      queue(source.file, start, start + 1, ';');
+      continue;
+    }
+    if (!enabled('javascript/lint')) continue;
+    const messages = linter.verify(source.code, {
+      languageOptions: {
+        ecmaVersion: 'latest',
+        sourceType: 'script',
+        parserOptions: { ecmaFeatures: { globalReturn: true } },
+      },
+      rules: { 'no-redeclare': 'error', 'no-dupe-keys': 'error' },
+    });
+    const code = linter.getSourceCode();
+    if (!code || messages.some((message) => message.fatal)) continue;
+    if (source.context === 'standalone') {
+      // Adjacent, identical declarations in one script have the same scope.
+      // Keep the last declaration, which is the one JavaScript hoists.
+      const body = code.ast.body;
+      for (let index = 1; index < body.length; index++) {
+        const earlier = body[index - 1]!;
+        const later = body[index]!;
+        if (
+          earlier.type !== 'FunctionDeclaration' ||
+          later.type !== 'FunctionDeclaration' ||
+          !earlier.id ||
+          earlier.id.name !== later.id?.name ||
+          !earlier.range ||
+          !later.range
+        )
+          continue;
+        const raw = source.code.slice(...earlier.range);
+        if (
+          raw !== source.code.slice(...later.range) ||
+          !/^\s*$/.test(source.code.slice(earlier.range[1], later.range[0]))
+        )
+          continue;
+        queue(source.file, earlier.range[0], earlier.range[1], raw, ';');
+      }
+    }
+    for (const message of messages) {
+      if (message.ruleId === 'no-dupe-keys') {
+        // Only discard an overwritten, empty object literal without comments.
+        const index = code.getIndexFromLoc({ line: message.line, column: message.column - 1 });
+        const key = code.getNodeByRangeIndex(index);
+        const property = key && (key as typeof key & { parent?: import('estree').Node }).parent;
+        const object =
+          property && (property as typeof property & { parent?: import('estree').Node }).parent;
+        if (
+          property?.type !== 'Property' ||
+          object?.type !== 'ObjectExpression' ||
+          property.computed ||
+          property.kind !== 'init'
+        )
+          continue;
+        const keyName = (p: import('estree').Property) =>
+          p.computed
+            ? undefined
+            : p.key.type === 'Identifier'
+              ? p.key.name
+              : p.key.type === 'Literal' && typeof p.key.value === 'string'
+                ? p.key.value
+                : undefined;
+        const name = keyName(property);
+        if (!name) continue;
+        // Adjacent duplicates preserve the insertion order of all other keys.
+        const propertyIndex = object.properties.indexOf(property);
+        for (const earlier of object.properties.slice(
+          Math.max(0, propertyIndex - 1),
+          propertyIndex
+        )) {
+          if (
+            earlier.type !== 'Property' ||
+            keyName(earlier) !== name ||
+            earlier.value.type !== 'ObjectExpression' ||
+            earlier.value.properties.length ||
+            !earlier.range
+          )
+            continue;
+          const raw = source.code.slice(earlier.range[0], earlier.range[1]);
+          if (!/^\s*(?:[\w$]+|"[^"\\]*"|'[^'\\]*')\s*:\s*\{\s*\}$/.test(raw)) continue;
+          const tail = source.code.slice(earlier.range[1]);
+          const comma = tail.match(/^[ \t]*,/);
+          if (!comma) continue;
+          const start = embeddedSourceOffset(
+            source.file,
+            source.code,
+            source.offset,
+            source.code.slice(0, earlier.range[0]).split(/\r?\n/).length,
+            source.code.slice(0, earlier.range[0]).split(/\r?\n/).slice(-1)[0]!.length + 1
+          );
+          const expected = raw + comma[0];
+          queue(source.file, start, start + expected.length, expected);
+        }
+        continue;
+      }
+      if (message.ruleId !== 'no-redeclare') continue;
+      const index = code.getIndexFromLoc({ line: message.line, column: message.column - 1 });
+      const node = code.getNodeByRangeIndex(index);
+      if (!node || node.type !== 'Identifier' || !node.range) continue;
+      const declaration = (node as typeof node & { parent?: import('estree').Node }).parent;
+      if (declaration?.type !== 'VariableDeclarator') continue;
+      const parent = (declaration as typeof declaration & { parent?: import('estree').Node })
+        .parent;
+      if (
+        declaration.id !== node ||
+        parent?.type !== 'VariableDeclaration' ||
+        parent.kind !== 'var' ||
+        parent.declarations.length !== 1
+      )
+        continue;
+      const enclosing = (parent as typeof parent & { parent?: import('estree').Node }).parent;
+      if (
+        !declaration.init &&
+        enclosing?.type !== 'ForInStatement' &&
+        enclosing?.type !== 'ForOfStatement'
+      )
+        continue;
+      const prefix = source.code.slice(parent.range![0], node.range[0]);
+      if (!/^var[ \t]+$/.test(prefix)) continue;
+      const target = embeddedSourceOffset(
+        source.file,
+        source.code,
+        source.offset,
+        message.line,
+        message.column
+      );
+      if (source.file.content.slice(target, target + node.name.length) !== node.name) continue;
+      queue(source.file, target - prefix.length, target, prefix);
+    }
+  }
+  let count = 0;
+  for (const [file, changes] of edits) {
+    let content = file.content;
+    let boundary = content.length;
+    for (const [start, { end, replacement }] of [...changes].sort((a, b) => b[0] - a[0])) {
+      if (end > boundary) continue;
+      content = content.slice(0, start) + replacement + content.slice(end);
+      boundary = start;
+      count++;
+    }
+    await fs.writeFile(path.resolve(root, file.path), content, 'utf8');
+  }
+  return { count };
 }

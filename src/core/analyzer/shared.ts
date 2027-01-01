@@ -69,6 +69,29 @@ export function offsetAtLine(content: string, targetLine: number, column: number
   return offset + indentation + Math.max(0, column - 1);
 }
 
+// Map a line in a decoded YAML script back to its original source line.
+export function embeddedSourceOffset(
+  file: ParsedSource,
+  code: string,
+  offset: number,
+  line: number,
+  column: number
+): number {
+  if (line === 1) return offset + Math.max(0, column - 1);
+  const firstLine = pos(file, offset).line;
+  const lines = file.content.split('\n');
+  const raw = lines[firstLine + line - 2]?.replace(/\r$/, '') ?? '';
+  const decoded = code.split(/\r?\n/)[line - 1] ?? '';
+  const start = raw.indexOf(decoded);
+  if (start < 0) return offsetAtLine(file.content, firstLine + line - 1, column);
+  return (
+    offsetAtLine(file.content, firstLine + line - 1, 1) -
+    (raw.match(/^[ \t]*/)?.[0].length ?? 0) +
+    start +
+    Math.max(0, column - 1)
+  );
+}
+
 export function applyRuleConfig(
   id: string,
   fallback: AnalysisSeverity,

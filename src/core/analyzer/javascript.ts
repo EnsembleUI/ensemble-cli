@@ -1,6 +1,87 @@
 import path from 'node:path';
 import type { AnalysisLocation, AnalysisSeverity, AnalyzerConfig, ParsedSource } from './types.js';
-import { applyRuleConfig, offsetAtLine, pos, ruleThreshold } from './shared.js';
+import { applyRuleConfig, embeddedSourceOffset, pos, ruleThreshold } from './shared.js';
+
+export type UnusedJavaScriptFunction = {
+  file: ParsedSource;
+  name: string;
+  start: number;
+  end: number;
+  location: AnalysisLocation;
+};
+
+// Standalone scripts share their functions with importing YAML and other scripts.
+// Treat even textual references as usage, including strings and comments, to avoid
+// deleting functions called through an indirect or dynamically constructed path.
+export async function findUnusedJavaScriptFunctions(
+  files: ParsedSource[]
+): Promise<UnusedJavaScriptFunction[]> {
+  // Dynamic evaluation or access to the global object can hide function names.
+  // In that case we cannot establish that a global function is unused.
+  const dynamicAccess =
+    /\b(?:eval|Function)\s*\(|\b(?:globalThis|window|global|self|this)\s*\[|\b(?:globalThis|window|global)\s*[;,)\]]/;
+  if (files.some((file) => dynamicAccess.test(file.content))) return [];
+
+  const { Linter } = await import('eslint');
+  const linter = new Linter();
+  const candidates: UnusedJavaScriptFunction[] = [];
+  for (const file of files) {
+    if (file.kind !== 'javascript') continue;
+    const messages = linter.verify(file.content, {
+      languageOptions: { ecmaVersion: 'latest', sourceType: 'script' },
+      rules: {},
+    });
+    const source = linter.getSourceCode();
+    if (!source || messages.some((message) => message.fatal)) continue;
+    // CommonJS exports and module-based APIs can be used outside the project.
+    if (/\b(?:module\s*\.\s*exports|exports\s*(?:\.|\[)|require\s*\()/.test(file.content)) continue;
+    for (const node of source.ast.body) {
+      if (node.type !== 'FunctionDeclaration' || !node.id || !node.range || !node.id.range)
+        continue;
+      const [start, end] = node.range;
+      const name = node.id.name;
+      if (file.content.slice(node.id.range[0], node.id.range[1]) !== name) continue;
+      // API dispatch in imported scripts is also treated as a runtime entry
+      // point by API reachability analysis. Preserve that contract here.
+      if (/\binvokeAPI\s*\(/.test(file.content.slice(start, end))) continue;
+      candidates.push({ file, name, start, end, location: pos(file, node.id.range[0]) });
+    }
+  }
+  const byName = new Map<string, UnusedJavaScriptFunction[]>();
+  for (const candidate of candidates) {
+    const entries = byName.get(candidate.name) ?? [];
+    entries.push(candidate);
+    byName.set(candidate.name, entries);
+  }
+  const used = new Set<string>();
+  for (const file of files) {
+    // Escaped identifiers can spell a function name without containing it literally.
+    const decoded = file.content.replace(
+      /\\u(?:\{([\da-fA-F]+)\}|([\da-fA-F]{4}))/g,
+      (raw, a: string, b: string) => {
+        const value = Number.parseInt(a ?? b, 16);
+        return value <= 0x10ffff ? String.fromCodePoint(value) : raw;
+      }
+    );
+    const identifiers = /[A-Za-z_$][\w$]*/g;
+    let match: RegExpExecArray | null;
+    while ((match = identifiers.exec(decoded))) {
+      const entries = byName.get(match[0]);
+      if (!entries || used.has(match[0])) continue;
+      // If decoding changed offsets, retain the name conservatively.
+      if (
+        decoded !== file.content ||
+        !entries.some(
+          (entry) => entry.file === file && match!.index >= entry.start && match!.index < entry.end
+        )
+      )
+        used.add(match[0]);
+    }
+  }
+  return candidates.filter(
+    (candidate) => !used.has(candidate.name) && byName.get(candidate.name)?.length === 1
+  );
+}
 
 type EmbeddedJavaScript = {
   file: ParsedSource;
@@ -8,7 +89,7 @@ type EmbeddedJavaScript = {
   offset: number;
   context: string;
 };
-type CloneSource = { file: ParsedSource; offset: number; kind: 'yaml' | 'javascript' };
+type CloneSource = { file: ParsedSource; code: string; offset: number };
 
 export async function checkJavaScript(
   files: ParsedSource[],
@@ -124,7 +205,9 @@ export async function checkJavaScript(
         globals.set(name, mode);
     } else {
       const owners = scriptOwners.get(file.path) ?? [];
-      let common: Map<string, 'readonly' | 'writable'> | undefined;
+      // A shared script can be loaded with different sets of imports. Only report
+      // names absent from every known owner as definitely undefined.
+      const available = new Map<string, 'readonly' | 'writable'>();
       for (const owner of owners) {
         const context = new Map(globalDeclarationsByFile.get(owner.path) ?? []);
         for (const imported of yamlImports.get(owner.path) ?? []) {
@@ -132,13 +215,11 @@ export async function checkJavaScript(
           for (const [name, mode] of declarations.get(imported) ?? [])
             if (!context.has(name) || mode === 'readonly') context.set(name, mode);
         }
-        if (!common) common = context;
-        else
-          for (const name of common.keys())
-            if (!context.has(name)) common.delete(name);
-            else if (context.get(name) === 'readonly') common.set(name, 'readonly');
+        for (const [name, mode] of context) {
+          if (!available.has(name) || mode === 'writable') available.set(name, mode);
+        }
       }
-      for (const [name, mode] of common ?? []) globals.set(name, mode);
+      for (const [name, mode] of available) globals.set(name, mode);
     }
     const root = file.value as Record<string, unknown> | undefined;
     const imports = root?.Import;
@@ -152,11 +233,11 @@ export async function checkJavaScript(
       const section = root?.[sectionName];
       if (!section || typeof section !== 'object') continue;
       const inputs = (section as Record<string, unknown>).inputs;
-      if (Array.isArray(inputs))
-        for (const input of inputs)
-          if (typeof input === 'string') globals.set(input, 'readonly');
-          else if (inputs && typeof inputs === 'object')
-            for (const input of Object.keys(inputs)) globals.set(input, 'readonly');
+      if (Array.isArray(inputs)) {
+        for (const input of inputs) if (typeof input === 'string') globals.set(input, 'readonly');
+      } else if (inputs && typeof inputs === 'object') {
+        for (const input of Object.keys(inputs)) globals.set(input, 'readonly');
+      }
     }
     return Object.fromEntries(globals);
   };
@@ -168,7 +249,7 @@ export async function checkJavaScript(
   // opt-in for YAML so runtime globals do not swamp actionable findings.
   const embeddedUndefinedEnabled =
     Object.prototype.hasOwnProperty.call(config.rules ?? {}, 'javascript/undefined') &&
-    applyRuleConfig('javascript/undefined', 'warning', config) !== undefined;
+    applyRuleConfig('javascript/undefined', 'error', config) !== undefined;
   type SourceMap = {
     source: (typeof embedded)[number];
     startLine: number;
@@ -233,18 +314,20 @@ export async function checkJavaScript(
           message.line - sourceMapping.startLine >= sourceLines.length
             ? sourceLines[relativeLine].length + 1
             : Math.max(1, message.column);
-        const firstSourceLine = pos(sourceMapping.source.file, sourceMapping.source.offset).line;
-        startOffset =
-          relativeLine === 0
-            ? sourceMapping.source.offset + column - 1
-            : offsetAtLine(
-                sourceMapping.source.file.content,
-                firstSourceLine + relativeLine,
-                column
-              );
+        startOffset = embeddedSourceOffset(
+          sourceFile,
+          sourceMapping.source.code,
+          sourceMapping.source.offset,
+          relativeLine + 1,
+          column
+        );
       }
       const severity: AnalysisSeverity =
-        message.ruleId === null || message.ruleId === 'no-dupe-keys' ? 'error' : 'warning';
+        message.ruleId === null ||
+        message.ruleId === 'no-dupe-keys' ||
+        message.ruleId === 'no-undef'
+          ? 'error'
+          : 'warning';
       const safeMessage =
         message.ruleId === null
           ? `Invalid JavaScript syntax: ${message.message}`
@@ -334,27 +417,54 @@ export async function checkDuplication(
     (source) => source.context !== 'binding' && source.code.split(/\r?\n/).length >= minLines
   );
   if (javascriptFiles.length === 0 && embeddedJavaScript.length === 0) return;
-  const [{ Detector, MemoryStore }, { Tokenizer }] = await Promise.all([
+  const [{ Detector, MemoryStore }, { Tokenizer, tokenize }] = await Promise.all([
     import('@jscpd/core'),
     import('@jscpd/tokenizer'),
   ]);
   const detector = new Detector(new Tokenizer(), new MemoryStore(), [], { minLines, minTokens });
-  const sourceById = new Map<
-    string,
-    { file: ParsedSource; offset: number; kind: 'yaml' | 'javascript' }
-  >();
+  const sourceById = new Map<string, CloneSource>();
+  const tokensById = new Map<string, ReturnType<typeof tokenize>>();
+  const signature = (id: string, range: [number, number]): string | undefined => {
+    const source = sourceById.get(id);
+    if (!source) return undefined;
+    const code = source.code.replace(/\r\n/g, '\n');
+    let tokens = tokensById.get(id);
+    if (!tokens) {
+      tokens = tokenize(code, 'javascript');
+      tokensById.set(id, tokens);
+    }
+    const significant = tokens.filter(
+      (token) =>
+        token.range[0] >= range[0] &&
+        token.range[1] <= range[1] &&
+        !['empty', 'new_line', 'comment', 'block-comment'].includes(token.type)
+    );
+    if (significant.length < minTokens) return undefined;
+    return JSON.stringify(
+      significant.map((token, index) => [
+        token.type,
+        token.value,
+        index > 0 && code.slice(significant[index - 1]!.range[1], token.range[0]).includes('\n'),
+      ])
+    );
+  };
+  const reportVerified = (clone: import('@jscpd/core').IClone) => {
+    const a = signature(clone.duplicationA.sourceId, clone.duplicationA.range);
+    const b = signature(clone.duplicationB.sourceId, clone.duplicationB.range);
+    if (a !== undefined && a === b) reportClone(clone, sourceById, add, 'javascript');
+  };
   for (const file of javascriptFiles) {
     if (file.content.split(/\r?\n/).length < minLines) continue;
-    sourceById.set(file.path, { file, offset: 0, kind: 'javascript' });
+    sourceById.set(file.path, { file, code: file.content, offset: 0 });
     const clones = await detector.detect(file.path, file.content, 'javascript');
-    for (const clone of clones) reportClone(clone, sourceById, add, 'javascript');
+    for (const clone of clones) reportVerified(clone);
   }
   let embeddedIndex = 0;
   for (const source of embeddedJavaScript) {
     const id = `${source.file.path}#embedded-${embeddedIndex++}`;
-    sourceById.set(id, { file: source.file, offset: source.offset, kind: 'javascript' });
+    sourceById.set(id, { file: source.file, code: source.code, offset: source.offset });
     const clones = await detector.detect(id, source.code, 'javascript');
-    for (const clone of clones) reportClone(clone, sourceById, add, 'javascript');
+    for (const clone of clones) reportVerified(clone);
   }
 }
 
@@ -373,18 +483,14 @@ function reportClone(
 ): void {
   const a = clone.duplicationA;
   const b = clone.duplicationB;
+  // Token ranges are source offsets. Overlapping matches in the
+  // same source do not represent two independent copies.
+  if (a.sourceId === b.sourceId && a.range[0] <= b.range[1] && b.range[0] <= a.range[1]) return;
   const aSource = sourceById.get(a.sourceId);
   const bSource = sourceById.get(b.sourceId);
   const start = (source: typeof aSource, line: number, column?: number) => {
     if (!source) return { file: a.sourceId, line, column: column ?? 1 };
-    const offset =
-      source.offset +
-      source.file.content
-        .split(/\r?\n/)
-        .slice(0, Math.max(0, line - 1))
-        .reduce((sum, text) => sum + text.length + 1, 0) +
-      (column ?? 1) -
-      1;
+    const offset = embeddedSourceOffset(source.file, source.code, source.offset, line, column ?? 1);
     const location = pos(source.file, offset);
     return { ...location, file: source.file.path };
   };
@@ -393,7 +499,7 @@ function reportClone(
   add(
     format === 'yaml' ? 'yaml/duplicate-block' : 'javascript/duplicate',
     'info',
-    `Duplicate ${format === 'yaml' ? 'YAML block' : 'JavaScript'} (${a.range[1] - a.range[0] + 1} lines).`,
+    `Duplicate ${format === 'yaml' ? 'YAML block' : 'JavaScript'} (${a.end.line - a.start.line + 1} lines).`,
     primary,
     [a.sourceId, b.sourceId, a.range[1] - a.range[0]].sort().join(':'),
     [related]

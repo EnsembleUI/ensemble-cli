@@ -87,6 +87,8 @@ export function validateInputs(
     actual && typeof actual === 'object' && !Array.isArray(actual)
       ? (actual as Record<string, unknown>)
       : {};
+  // These widget properties are handled by the runtime for all widgets.
+  const runtimeWidgetInputs = new Set(['visible', 'testId', 'id']);
   const expected = declaration.known;
   for (const input of declaration.required)
     if (!(input in values)) {
@@ -99,7 +101,7 @@ export function validateInputs(
       );
     }
   for (const input of Object.keys(values))
-    if (!expected.has(input)) {
+    if (!expected.has(input) && !(kind === 'widget' && runtimeWidgetInputs.has(input))) {
       add(
         'input/invalid',
         'error',
@@ -143,14 +145,14 @@ export function widgetBodyUsesInput(
   input: string
 ): boolean {
   const escaped = input.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const binding = new RegExp(`^\\s*${escaped}(?=$|[\\s.?!\\[)=,+-])`);
+
   const identifier = new RegExp(`(^|[^\\w$])${escaped}($|[^\\w$])`);
   return values.some((value) => {
     if (value.file !== file || value.path.length < bodyPath.length) return false;
     if (!bodyPath.every((part, index) => value.path[index]?.toLowerCase() === part.toLowerCase()))
       return false;
     if (typeof value.value !== 'string') return false;
-    if ([...value.value.matchAll(/\$\{([^{}]+)\}/g)].some((match) => binding.test(match[1]!)))
+    if ([...value.value.matchAll(/\$\{([^{}]+)\}/g)].some((match) => identifier.test(match[1]!)))
       return true;
     return (
       value.key?.toLowerCase() === 'body' &&

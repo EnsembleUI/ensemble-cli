@@ -32,6 +32,37 @@ afterEach(async () => {
 });
 
 describe('analyzeProject', () => {
+  it('assigns actionable default severities to missing APIs, undefined names and large definitions', async () => {
+    const root = await makeProject();
+    await write(
+      root,
+      '.ensemble-analyze.json',
+      JSON.stringify({ thresholds: { oversizedDefinitionBytes: 10 } })
+    );
+    await write(root, 'screens/Home.yaml', 'View:\n  body: {}\n');
+    await write(
+      root,
+      'scripts/Example.js',
+      "ensemble.invokeAPI('missingApi', {});\nunknownName();\n"
+    );
+    const { report } = await analyzeProject({ project: root });
+    expect(report.findings).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          ruleId: 'reference/missing',
+          severity: 'error',
+          message: expect.stringContaining('missingApi'),
+        }),
+        expect.objectContaining({
+          ruleId: 'javascript/undefined',
+          severity: 'error',
+          message: expect.stringContaining('unknownName'),
+        }),
+        expect.objectContaining({ ruleId: 'definition/size', severity: 'warning' }),
+      ])
+    );
+  });
+
   it('removes invalid widget arguments but keeps arguments consumed by the widget body', async () => {
     const root = await makeProject();
     await write(
@@ -2017,4 +2048,238 @@ View:
       'Baseline file not found'
     );
   });
+});
+
+describe('safe JavaScript cleanup', () => {
+  it('removes adjacent identical function declarations only within a standalone script', async () => {
+    const root = await makeProject();
+    const declaration = 'function calculate(value) {\n  return value + 1;\n}';
+    await write(root, 'screens/Home.yaml', 'View: {}\n');
+    await write(root, 'scripts/Example.js', declaration + '\n' + declaration + '\ncalculate(1);\n');
+    await write(root, 'scripts/Other.js', declaration + '\ncalculate(2);\n');
+    const result = await analyzeProject({ project: root, fix: true });
+    expect(result.fixesApplied?.simpleJavaScriptFixes).toBe(1);
+    expect(
+      (await fs.readFile(path.join(root, 'scripts/Example.js'), 'utf8')).match(
+        /function calculate/g
+      )
+    ).toHaveLength(1);
+    expect(await fs.readFile(path.join(root, 'scripts/Other.js'), 'utf8')).toContain(declaration);
+    expect(
+      (await analyzeProject({ project: root, fix: true })).fixesApplied?.simpleJavaScriptFixes
+    ).toBeUndefined();
+  });
+
+  it('does not remove different declarations with the same name', async () => {
+    const root = await makeProject();
+    await write(root, 'screens/Home.yaml', 'View: {}\n');
+    await write(
+      root,
+      'scripts/Example.js',
+      'function calculate() { return 1; }\nfunction calculate() { return 2; }\ncalculate();\n'
+    );
+    await analyzeProject({ project: root, fix: true });
+    const code = await fs.readFile(path.join(root, 'scripts/Example.js'), 'utf8');
+    expect(code).toContain('return 1');
+    expect(code).toContain('return 2');
+  });
+
+  it('removes only unreferenced top-level script functions across the project', async () => {
+    const root = await makeProject();
+    await write(
+      root,
+      'screens/Home.yaml',
+      'Import: [Example]\nView:\n  onLoad:\n    executeCode:\n      body: |\n        usedFromYaml();\n'
+    );
+    await write(
+      root,
+      'scripts/Example.js',
+      [
+        'function unusedHelper() { return 1; }',
+        'function usedFromYaml() { return 2; }',
+        'function usedFromScript() { return 3; }',
+        'function usedByName() { return 4; }',
+        'function outer() { function nested() {} return nested; }',
+      ].join('\n')
+    );
+    await write(
+      root,
+      'scripts/Other.js',
+      'usedFromScript();\nconst callback = "usedByName";\nouter();\n'
+    );
+    const before = await analyzeProject({ project: root });
+    expect(
+      before.report.findings
+        .filter((f) => f.ruleId === 'javascript/unused-function')
+        .map((f) => f.message)
+    ).toEqual(['Top-level function "unusedHelper" has no statically detected references.']);
+    const result = await analyzeProject({ project: root, fix: true });
+    expect(result.fixesApplied?.unusedJavaScriptFunctionsRemoved).toBe(1);
+    const code = await fs.readFile(path.join(root, 'scripts/Example.js'), 'utf8');
+    expect(code).not.toContain('unusedHelper');
+    for (const name of ['usedFromYaml', 'usedFromScript', 'usedByName', 'nested'])
+      expect(code).toContain(name);
+    expect(
+      (await analyzeProject({ project: root, fix: true })).fixesApplied
+        ?.unusedJavaScriptFunctionsRemoved
+    ).toBeUndefined();
+  });
+
+  it('preserves functions when dynamic global access or a suppression prevents proof of disuse', async () => {
+    const root = await makeProject();
+    await write(root, 'screens/Home.yaml', 'View: {}\n');
+    await write(
+      root,
+      'scripts/Example.js',
+      '// ensemble-analyze-disable-next-line javascript/unused-function\nfunction suppressed() {}\nfunction uncertain() {}\n'
+    );
+    await write(root, 'scripts/Other.js', 'const callback = globalThis[key];\n');
+    await analyzeProject({ project: root, fix: true });
+    expect(await fs.readFile(path.join(root, 'scripts/Example.js'), 'utf8')).toContain(
+      'function uncertain'
+    );
+    await fs.rm(path.join(root, 'scripts/Other.js'));
+    await analyzeProject({ project: root, fix: true });
+    const code = await fs.readFile(path.join(root, 'scripts/Example.js'), 'utf8');
+    expect(code).toContain('function suppressed');
+    expect(code).not.toContain('function uncertain');
+  });
+
+  it('fixes redundant initialized var declarations and overwritten empty objects idempotently', async () => {
+    const root = await makeProject();
+    await write(root, 'screens/Home.yaml', 'View: {}\n');
+    await write(
+      root,
+      'scripts/Example.js',
+      'var count = 1;\nvar count = 2;\nvar a = 1, count = 3;\nfor (var count in data) {}\nvar data = { key: {}, key: { value: 1 } };\n'
+    );
+    const result = await analyzeProject({ project: root, fix: true });
+    expect(result.fixesApplied?.simpleJavaScriptFixes).toBe(3);
+    const code = await fs.readFile(path.join(root, 'scripts/Example.js'), 'utf8');
+    expect(code).toContain('count = 2;');
+    expect(code).toContain('var a = 1, count = 3;');
+    expect(code).not.toContain('key: {},');
+    const again = await analyzeProject({ project: root, fix: true });
+    expect(again.fixesApplied?.simpleJavaScriptFixes).toBeUndefined();
+  });
+
+  it('removes a trailing binding terminator only when the expression parses', async () => {
+    const root = await makeProject();
+    await write(
+      root,
+      'screens/Home.yaml',
+      'View:\n  body:\n    Text:\n      text: |-\n        ${\n          flag ? "yes" : "no";\n        }\n'
+    );
+    const result = await analyzeProject({ project: root, fix: true });
+    expect(result.fixesApplied?.simpleJavaScriptFixes).toBe(1);
+    const screen = await fs.readFile(path.join(root, 'screens/Home.yaml'), 'utf8');
+    expect(screen).toContain('flag ? "yes" : "no"\n');
+  });
+
+  it('preserves runtime widget inputs and inputs referenced inside expressions', async () => {
+    const root = await makeProject();
+    await write(
+      root,
+      'widgets/Card.yaml',
+      'Widget:\n  inputs: [unused]\n  body:\n    Text:\n      text: "${flag ? title : fallback}"\n'
+    );
+    await write(
+      root,
+      'screens/Home.yaml',
+      'View:\n  body:\n    Card:\n      inputs:\n        title: hello\n        visible: true\n        testId: card\n'
+    );
+    const result = await analyzeProject({ project: root, fix: true });
+    expect(result.report.findings.filter((f) => f.ruleId === 'input/invalid')).toHaveLength(0);
+    const screen = await fs.readFile(path.join(root, 'screens/Home.yaml'), 'utf8');
+    expect(screen).toContain('title: hello');
+    expect(screen).toContain('visible: true');
+    expect(screen).toContain('testId: card');
+  });
+});
+
+it('preserves local widgets used by modals, headers and JavaScript dialogs', async () => {
+  const root = await makeProject();
+  await write(
+    root,
+    'screens/Home.yaml',
+    `View:
+  header:
+    titleWidget: CustomHeader
+  onLoad:
+    showBottomModal:
+      body: NameEdit
+  body:
+    Column:
+      onTap:
+        executeCode:
+          body: |
+            ensemble.showDialog({ widget: { WarningDialog: { inputs: {} } } });
+CustomHeader:
+  body: { Text: { text: Header } }
+NameEdit:
+  body: { Text: { text: Edit } }
+WarningDialog:
+  body: { Text: { text: Warning } }
+`
+  );
+  await analyzeProject({ project: root, fix: true });
+  const screen = await fs.readFile(path.join(root, 'screens/Home.yaml'), 'utf8');
+  expect(screen).toContain('CustomHeader:');
+  expect(screen).toContain('NameEdit:');
+  expect(screen).toContain('WarningDialog:');
+});
+
+it('preserves screen APIs invoked by scripts imported by nested widgets', async () => {
+  const root = await makeProject();
+  await write(
+    root,
+    'screens/Home.yaml',
+    `View:
+  body:
+    Outer:
+API:
+  fetchData:
+    url: https://example.com
+`
+  );
+  await write(root, 'widgets/Outer.yaml', 'Widget:\n  body:\n    Inner: {}\n');
+  await write(
+    root,
+    'widgets/Inner.yaml',
+    'Import: [Data]\nWidget:\n  body:\n    Button:\n      label: Load\n'
+  );
+  await write(
+    root,
+    'scripts/Data.js',
+    "function load() { ensemble.invokeAPI('fetchData', {}); }\n"
+  );
+  const result = await analyzeProject({ project: root, fix: true });
+  expect(
+    result.report.findings.some((f) => f.ruleId === 'api/unused' && f.message.includes('fetchData'))
+  ).toBe(false);
+  expect(await fs.readFile(path.join(root, 'screens/Home.yaml'), 'utf8')).toContain('fetchData:');
+});
+
+it('preserves screens declared as roots in the app manifest', async () => {
+  const root = await makeProject();
+  await write(
+    root,
+    '.manifest.json',
+    JSON.stringify({ screens: [{ name: 'External', isRoot: true }] })
+  );
+  await write(root, 'screens/Home.yaml', 'View: {}\n');
+  await write(root, 'screens/External.yaml', 'View: {}\n');
+  const result = await analyzeProject({ project: root, fix: true });
+  expect(
+    result.report.findings.some((f) => f.ruleId === 'screen/unused' && f.file.includes('External'))
+  ).toBe(false);
+  expect(await fs.readFile(path.join(root, 'screens/External.yaml'), 'utf8')).toContain('View:');
+});
+
+it('does not interpret translation text as an action or widget reference', async () => {
+  const root = await makeProject();
+  await write(root, 'screens/Home.yaml', 'View: {}\n');
+  await write(root, 'translations/en.yaml', 'common:\n  action: Action\n  image: Image\n');
+  const result = await analyzeProject({ project: root });
+  expect(result.report.findings.some((f) => f.ruleId === 'reference/missing')).toBe(false);
 });

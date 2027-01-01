@@ -146,7 +146,11 @@ export function checkStructure(
     if (canonical) {
       for (const [locale, keys] of byLanguage)
         for (const key of canonical)
-          if (usedTranslationKeys.has(normName(key)) && !keys.has(key)) {
+          if (
+            !isFrameworkTranslationKey(key) &&
+            usedTranslationKeys.has(normName(key)) &&
+            !keys.has(key)
+          ) {
             const resource = translations.find(
               (item) => item.name.split('/').pop()!.toLowerCase() === locale
             )!;

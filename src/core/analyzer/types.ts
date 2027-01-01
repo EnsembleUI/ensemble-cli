@@ -51,6 +51,8 @@ export interface AnalyzeResult {
   exitCode: 0 | 1;
   fixesApplied?: {
     count: number;
+    simpleJavaScriptFixes?: number;
+    unusedJavaScriptFunctionsRemoved?: number;
     unusedInputsRemoved?: number;
     invalidInputsRemoved?: number;
     invalidJavaScriptEscapesRemoved?: number;

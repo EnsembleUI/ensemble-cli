@@ -17,7 +17,12 @@ import {
   type AnalyzerResource as Resource,
   type AnalyzerReference as Ref,
 } from './shared.js';
-import { checkDuplication, checkJavaScript, checkSecrets } from './javascript.js';
+import {
+  checkDuplication,
+  checkJavaScript,
+  checkSecrets,
+  findUnusedJavaScriptFunctions,
+} from './javascript.js';
 import {
   checkStructure,
   collectTranslationKeys,
@@ -39,6 +44,8 @@ import {
 } from './sources.js';
 import {
   fixInvalidJavaScriptNotEscapes,
+  fixSimpleJavaScriptDeclarations,
+  removeUnusedJavaScriptFunctions,
   removeYamlMapEntries,
   removeInvalidInputArguments,
   removeUnusedInputs,
@@ -62,6 +69,7 @@ const STATIC_REFERENCE_KEYS = new Map<string, string>([
   ['navigatemodalscreen', 'screens'],
   ['widget', 'widgets'],
   ['loadingwidget', 'widgets'],
+  ['titlewidget', 'widgets'],
   // Carousel uses these properties to name custom local or shared indicator widgets.
   ['indicatorwidget', 'widgets'],
   ['selectedindicatorwidget', 'widgets'],
@@ -502,6 +510,8 @@ async function analyzeProjectPass(
     const resourceName = nameFromPath(file);
     if (resourceName)
       resources.push({ ...resourceName, file, loc: nodeLocation(file, file.document.contents) });
+    // Locale entries are text data and do not contain executable widget or action tags.
+    if (resourceName?.kind === 'translations') continue;
     const rootMap = file.document.contents;
     if (isMap(rootMap)) {
       if (resourceName?.kind === 'screens') {
@@ -640,7 +650,9 @@ async function analyzeProjectPass(
       const bodyParent = located.path[located.path.length - 2]?.toLowerCase();
       if (
         key === 'body' &&
-        ['showdialog', 'showbottomsheet'].includes(bodyParent ?? '') &&
+        ['showdialog', 'showbottomsheet', 'showbottommodal', 'showmodal', 'showtoast'].includes(
+          bodyParent ?? ''
+        ) &&
         typeof value === 'string' &&
         !/[${}]/.test(value)
       ) {
@@ -1084,6 +1096,32 @@ async function analyzeProjectPass(
     resourceMap.set(key, previous);
   }
 
+  // JavaScript dialog descriptors can contain widget tags in an object.
+  // Preserve their local or shared definitions just as for YAML widget tags.
+  for (const source of scriptSources) {
+    if (source.context === 'binding') continue;
+    const widgetDescriptor = /\bwidget\s*:\s*\{\s*["']?([A-Za-z_$][\w$]*)["']?\s*:/g;
+    let match: RegExpExecArray | null;
+    while ((match = widgetDescriptor.exec(source.code))) {
+      const name = match[1]!;
+      if (
+        !localWidgetsByFile.get(source.file.path)?.has(normName(name)) &&
+        !widgetInputs.has(normName(name)) &&
+        !resources.some(
+          (resource) => resource.kind === 'widgets' && normName(resource.name) === normName(name)
+        )
+      )
+        continue;
+      references.push({
+        kind: 'widgets',
+        name,
+        file: source.file,
+        loc: pos(source.file, source.offset + match.index),
+        token: 'javascript-widget-descriptor',
+      });
+    }
+  }
+
   // Custom widget tags are resource references in Ensemble definitions.
   for (const located of values) {
     if (!located.key) continue;
@@ -1211,6 +1249,20 @@ async function analyzeProjectPass(
     resourceByName.set(key, bucket);
   }
   const used = new Set<string>();
+  // Root screens can be opened by the host application without an in-app route.
+  const manifest = files.find((file) => file.path === '.manifest.json')?.value as
+    Record<string, unknown> | undefined;
+  if (Array.isArray(manifest?.screens))
+    for (const entry of manifest.screens)
+      if (
+        entry &&
+        typeof entry === 'object' &&
+        entry.isRoot === true &&
+        typeof entry.name === 'string'
+      ) {
+        const screen = resourceByName.get(`screens:${normName(entry.name)}`)?.[0];
+        if (screen) used.add(`screens:${normName(screen.name)}`);
+      }
   const projectConfig = files.find((file) => file.path === 'ensemble.config.json')?.value as
     Record<string, unknown> | undefined;
   for (const configuredHome of configuredAppHomes(projectConfig)) {
@@ -1267,7 +1319,8 @@ async function analyzeProjectPass(
       resourceByName.get(`${ref.kind}:${candidate}`) ??
       resourceByName.get(`${ref.kind}:${basename}`);
     if (!target && ref.kind !== 'assets') {
-      const severity: AnalysisSeverity = ref.kind === 'screens' ? 'error' : 'warning';
+      const severity: AnalysisSeverity =
+        ref.kind === 'screens' || ref.kind === 'apis' ? 'error' : 'warning';
       add(
         'reference/missing',
         severity,
@@ -1523,21 +1576,24 @@ async function analyzeProjectPass(
   }
   for (const declaration of apiDefinitionList) {
     if (deletedScreenFiles.has(declaration.file.path)) continue;
-    const rootValue = declaration.file.value as Record<string, unknown> | undefined;
-    const rawImports = rootValue?.Import;
-    const importedScripts = new Set(
-      (Array.isArray(rawImports) ? rawImports : rawImports ? [rawImports] : [])
-        .filter((item): item is string => typeof item === 'string')
-        .map((item) =>
-          item.replace(/\\/g, '/').replace(/\.js$/i, '').split('/').pop()!.toLowerCase()
-        )
-    );
+    const reachableWidgets = widgetFilesByScreen.get(declaration.file.path) ?? new Set<string>();
+    const importedScripts = new Set<string>();
+    const owners = new Set([declaration.file.path, ...reachableWidgets]);
+    for (const owner of files) {
+      if (!owners.has(owner.path)) continue;
+      const rawImports = (owner.value as Record<string, unknown> | undefined)?.Import;
+      for (const item of Array.isArray(rawImports) ? rawImports : rawImports ? [rawImports] : [])
+        if (typeof item === 'string')
+          importedScripts.add(
+            item.replace(/\\/g, '/').replace(/\.js$/i, '').split('/').pop()!.toLowerCase()
+          );
+    }
     const invoked = references.some(
       (reference) =>
         reference.kind === 'apis' &&
         normName(reference.name) === declaration.name &&
         (reference.file.path === declaration.file.path ||
-          (widgetFilesByScreen.get(declaration.file.path)?.has(reference.file.path) ?? false) ||
+          reachableWidgets.has(reference.file.path) ||
           (reference.file.kind === 'javascript' &&
             importedScripts.has(
               path.basename(reference.file.path).replace(/\.js$/i, '').toLowerCase()
@@ -1552,10 +1608,20 @@ async function analyzeProjectPass(
           typeof value.value === 'string' &&
           /\$\{/.test(value.value)
       ) ||
+      files.some(
+        (file) =>
+          file.kind === 'javascript' &&
+          importedScripts.has(path.basename(file.path).replace(/\.js$/i, '').toLowerCase()) &&
+          /\binvokeAPI\s*\(\s*(?![\s'"])/.test(file.content)
+      ) ||
       scriptSources.some(
         (source) =>
-          source.file.path === declaration.file.path &&
-          /\binvokeAPI\s*\(\s*(?!['"])/.test(source.code)
+          (owners.has(source.file.path) ||
+            (source.file.kind === 'javascript' &&
+              importedScripts.has(
+                path.basename(source.file.path).replace(/\.js$/i, '').toLowerCase()
+              ))) &&
+          /\binvokeAPI\s*\(\s*(?![\s'"])/.test(source.code)
       );
     if (invoked || dynamicInvocation) continue;
     add(
@@ -1676,10 +1742,10 @@ async function analyzeProjectPass(
       'definition/size',
       config.thresholds?.oversizedDefinitionBytes ?? 65_536
     );
-    if (bytes > threshold)
+    if (resource.kind !== 'translations' && bytes > threshold)
       add(
         'definition/size',
-        'info',
+        'warning',
         `Definition is ${bytes} bytes (configured threshold: ${threshold}).`,
         resource.loc,
         `${resource.kind}:${normName(resource.name)}:size`
@@ -1741,6 +1807,18 @@ async function analyzeProjectPass(
         );
     }
   }
+  const sourceSnapshots = new Map(files.map((file) => [file.path, file.content]));
+  const unusedJavaScriptFunctions = applyRuleConfig('javascript/unused-function', 'info', config)
+    ? await findUnusedJavaScriptFunctions(files)
+    : [];
+  for (const candidate of unusedJavaScriptFunctions)
+    add(
+      'javascript/unused-function',
+      'info',
+      `Top-level function "${candidate.name}" has no statically detected references.`,
+      candidate.location,
+      `unused-function:${candidate.file.path}:${candidate.name}`
+    );
   await checkJavaScript(files, scriptSources, add, config);
   await checkDuplication(files, scriptSources, add, config);
   await checkSecrets(files, add);
@@ -1767,6 +1845,22 @@ async function analyzeProjectPass(
   const invalidInputFix = options.fix
     ? await removeInvalidInputArguments(root, values, findings)
     : { count: 0, findings: new Set<string>() };
+  const simpleJavaScriptFix = options.fix
+    ? await fixSimpleJavaScriptDeclarations(root, files, scriptSources, sourceSnapshots, config)
+    : { count: 0 };
+  const unusedJavaScriptFunctionsRemoved = options.fix
+    ? await removeUnusedJavaScriptFunctions(
+        root,
+        unusedJavaScriptFunctions.filter(
+          (candidate) =>
+            !suppressionsFor(candidate.file).some(
+              (rule) =>
+                (rule.rule === '*' || rule.rule === 'javascript/unused-function') &&
+                (rule.file || rule.line === candidate.location.line)
+            )
+        )
+      )
+    : 0;
   let fixesApplied: AnalyzeResult['fixesApplied'];
   let fixedTranslationKeys = new Set<string>();
   let removedTranslationKeys = new Set<string>();
@@ -1792,10 +1886,14 @@ async function analyzeProjectPass(
       localActionsRemoved ||
       unusedAssetsRemoved ||
       unusedInputFix.count ||
-      invalidInputFix.count
+      invalidInputFix.count ||
+      unusedJavaScriptFunctionsRemoved ||
+      simpleJavaScriptFix.count
     ) {
       fixesApplied = {
         count: fixed.count,
+        ...(simpleJavaScriptFix.count ? { simpleJavaScriptFixes: simpleJavaScriptFix.count } : {}),
+        ...(unusedJavaScriptFunctionsRemoved ? { unusedJavaScriptFunctionsRemoved } : {}),
         ...(unusedInputFix.count ? { unusedInputsRemoved: unusedInputFix.count } : {}),
         ...(invalidInputFix.count ? { invalidInputsRemoved: invalidInputFix.count } : {}),
         ...(invalidJavaScriptEscapeFix.count

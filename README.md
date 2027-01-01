@@ -115,6 +115,10 @@ The JSON report is deterministic and contains relative source locations and stab
 
 JavaScript unused-variable lint is opt-in because Ensemble code frequently uses runtime-provided and cross-context names. Enable it with the `javascript/unused` rule if it suits the project.
 
+The `javascript/unused-function` informational rule checks top-level functions in standalone scripts by default. It preserves names found elsewhere in the project, including in YAML and other scripts, and skips the check when dynamic global access or evaluation is detected. Functions in module-based scripts and functions containing API dispatch are also preserved. `--fix` removes the remaining unreferenced declarations. Disable this rule in `.ensemble-analyze.json` if the host calls script functions by name from outside the project.
+
+The `javascript/duplicate` rule verifies matching JavaScript tokens and line breaks before reporting a clone. It ignores formatting and comments. `--fix` removes adjacent, identical top-level function declarations within the same standalone script, keeping the last declaration. Other matches require review because moving code between scripts or YAML blocks can change scope, execution order, and inputs.
+
 Example `.ensemble-analyze.json`:
 
 ```json
