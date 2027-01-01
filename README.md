@@ -21,6 +21,7 @@ ensemble release
 ensemble add
 ensemble enable
 ensemble test
+ensemble analyze
 ensemble update
 ```
 
@@ -38,6 +39,7 @@ ensemble update
 | `ensemble add`     | Add a new screen, widget, script, action, translation, or asset                                 |
 | `ensemble enable`  | Enable starter modules (camera, location, google_maps, etc.) in a Flutter app                   |
 | `ensemble test`    | Run declarative YAML tests in a Flutter starter project                                         |
+| `ensemble analyze` | Analyze Ensemble app definitions locally without changing them                                  |
 | `ensemble update`  | Update the CLI to the latest version                                                            |
 
 ### Options
@@ -96,6 +98,62 @@ ensemble update
 ### `ensemble test`
 
 Run YAML tests in a Flutter starter project (starter root or `ensemble/apps/<app>`). Other flags pass through to the runner. See [docs/ensemble-test.md](docs/ensemble-test.md).
+
+### `ensemble analyze`
+
+Analyze YAML and JavaScript definitions without pushing or running the app. It works with built-in defaults; create `.ensemble-analyze.json` only to override rules or thresholds. Analysis is read-only unless you pass `--fix`.
+
+```bash
+ensemble analyze
+ensemble analyze --format json
+ensemble analyze --project ./my-app --baseline .ensemble-analyze-baseline.json
+ensemble analyze --write-baseline .ensemble-analyze-baseline.json
+ensemble analyze --fix
+```
+
+The JSON report is deterministic and contains relative source locations and stable rule IDs. JSON mode writes only the report to stdout. Exit codes are `0` when no blocking errors remain, `1` when errors are reported, and `2` when analyzer/configuration execution fails. Warnings and informational findings do not block by default.
+
+JavaScript unused-variable lint is opt-in because Ensemble code frequently uses runtime-provided and cross-context names. Enable it with the `javascript/unused` rule if it suits the project.
+
+The `javascript/unused-function` informational rule checks top-level functions in standalone scripts by default. It preserves names found elsewhere in the project, including in YAML and other scripts, and skips the check when dynamic global access or evaluation is detected. Functions in module-based scripts and functions containing API dispatch are also preserved. `--fix` removes the remaining unreferenced declarations. Disable this rule in `.ensemble-analyze.json` if the host calls script functions by name from outside the project.
+
+The `javascript/duplicate` rule verifies matching JavaScript tokens and line breaks before reporting a clone. It ignores formatting and comments. `--fix` removes adjacent, identical top-level function declarations within the same standalone script, keeping the last declaration. It also extracts equivalent complete API response handlers across files, preferring a related JavaScript file already imported by every caller. When no suitable shared import is found, it uses `scripts/SharedLogic.js` and adds imports as needed. Related functions are identified by meaningful name and code terms. Known dependencies are passed explicitly. The runtime-global `ensemble` is accessed directly. Existing generated handlers are updated when their call sites can be safely matched. Extraction skips handlers with unknown dependencies, unsafe syntax, differing comments, or unsupported YAML layouts. Other matches require review because moving code between scripts or YAML blocks can change scope, execution order, and inputs.
+
+The `api/ownership` rule identifies screen APIs used by a single reachable widget. With `--fix`, it moves the definition into that widget. APIs called by the screen, multiple widgets, or scripts stay on the screen. The fix also skips shared widget files, dynamic API dispatch, and definitions whose bindings cannot be resolved in the destination.
+
+Example `.ensemble-analyze.json`:
+
+```json
+{
+  "rules": {
+    "javascript/undefined": "error",
+    "javascript/unused": "warning",
+    "widget/unused": false,
+    "screen/unused": false,
+    "script/unused": false,
+    "action/unused": false,
+    "api/unused": false,
+    "asset/unused": false,
+    "definition/size": { "severity": "warning", "threshold": 32768 }
+  },
+  "thresholds": {
+    "duplicateLines": 10,
+    "duplicateTokens": 60
+  }
+}
+```
+
+YAML and JavaScript files support targeted suppressions. Put a disable directive on the finding line, the preceding line for `disable-next-line`, or at the top of a file for `disable-file`; add `-- reason` to record why the finding is suppressed:
+
+```yaml
+# ensemble-analyze-disable-next-line reference/missing -- Loaded by the host app at runtime
+```
+
+Use `--baseline <file>` to report only findings absent from a committed baseline. `--write-baseline <file>` is the explicit operation that writes a baseline; it never modifies app definitions. Baselines contain finding fingerprints only, not source values.
+
+`--fix` is an explicit file-writing operation. It first removes translation keys that have no statically detected app references from every locale, then attempts to translate missing keys only when the key is referenced by the app. It tries [`google-translate-api-x`](https://www.npmjs.com/package/google-translate-api-x) first and automatically falls back to [`bing-translate-api`](https://www.npmjs.com/package/bing-translate-api) if Google fails. Both providers require network access and use their public translation endpoints, which may be limited. When a network requires an HTTP proxy, set `HTTPS_PROXY` (or `HTTP_PROXY`) to the proxy URL; `--fix` routes both providers through it. If both providers fail, those translations are skipped, the missing-translation findings remain in the report, and analysis continues with other fixes. Newly translated entries are reported as `translation/review` findings with the provider in that run so they can be checked before shipping. It does not add marker comments, create locale files, or overwrite existing values. For dynamic translation references with a detectable namespace, keys in that namespace are preserved and considered for missing-locale translation; if a dynamic reference has no detectable scope, deletion is skipped to avoid removing keys that static analysis cannot trace.
+
+`--fix` also removes declared widget or action inputs that have no detected references and unsupported widget or action arguments; when every input in a declaration or call is removed, it removes the entire `inputs` section. It preserves undeclared widget arguments that are statically consumed by the widget body. It removes statically unused widget and screen files before cleaning unused translation keys and adding missing translations. The screen check preserves screens referenced through statically traced navigation, configured app homes, and findings suppressed by the project. Unused scripts and actions remain in place and are reported as possible root cleanups for review because dynamically constructed references may not be visible to static analysis.
 
 ### `ensemble add`
 

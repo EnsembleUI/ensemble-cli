@@ -36,11 +36,20 @@
   "license": "MIT",
   "type": "commonjs",
   "dependencies": {
+    "@jscpd/core": "^4.2.5",
+    "@jscpd/tokenizer": "^4.2.6",
+    "@secretlint/core": "^14.1.0",
+    "bing-translate-api": "^4.3.0",
     "commander": "^12.1.0",
+    "eslint": "^10.16.0",
+    "google-translate-api-x": "^10.7.3",
+    "https-proxy-agent": "^9.1.0",
     "jiti": "^2.4.2",
     "picocolors": "^1.1.0",
     "prompts": "^2.4.2",
-    "tar": "^7.5.22"
+    "tar": "^7.5.22",
+    "undici": "^8.14.1",
+    "yaml": "^2.9.1"
   },
   "devDependencies": {
     "@types/node": "^24",
