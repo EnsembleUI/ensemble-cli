@@ -151,7 +151,7 @@ describe('analyzeProject', () => {
     expect(result.fixPlan).toBeUndefined();
   });
 
-  it('deletes only unused screens in fix mode and preserves the app home and referenced screens', async () => {
+  it('deletes unreachable screen chains while preserving app homes and suppressed screens', async () => {
     const root = await makeProject();
     await write(root, 'screens/Home.yaml', 'View: {}\n');
     await write(root, 'screens/UsedScreen.yaml', 'View: {}\n');
@@ -175,9 +175,11 @@ describe('analyzeProject', () => {
 
     const result = await analyzeProject({ project: root, fix: true });
 
-    expect(result.fixesApplied).toEqual({ count: 0, unusedScreensRemoved: 2 });
+    expect(result.fixesApplied).toEqual({ count: 0, unusedScreensRemoved: 3 });
     await expect(fs.access(path.join(root, 'screens/Home.yaml'))).resolves.toBeUndefined();
-    await expect(fs.access(path.join(root, 'screens/UsedScreen.yaml'))).resolves.toBeUndefined();
+    await expect(fs.access(path.join(root, 'screens/UsedScreen.yaml'))).rejects.toMatchObject({
+      code: 'ENOENT',
+    });
     await expect(
       fs.access(path.join(root, 'screens/PreservedScreen.yaml'))
     ).resolves.toBeUndefined();
@@ -190,6 +192,566 @@ describe('analyzeProject', () => {
     expect(result.report.findings.some((finding) => finding.ruleId === 'screen/unused')).toBe(
       false
     );
+  });
+
+  it('cascades screen cleanup through destinations used only by deleted screens', async () => {
+    const root = await makeProject();
+    await write(root, 'ensemble.config.json', '{"appHome":"Home"}\n');
+    await write(root, 'screens/Home.yaml', 'View: {}\n');
+    await write(
+      root,
+      'screens/OrphanA.yaml',
+      `View:
+  body:
+    Button:
+      onTap:
+        navigateScreen:
+          name: OrphanB
+`
+    );
+    await write(root, 'screens/OrphanB.yaml', 'View: {}\n');
+
+    const result = await analyzeProject({ project: root, fix: true });
+
+    expect(result.fixesApplied?.unusedScreensRemoved).toBe(2);
+    await expect(fs.access(path.join(root, 'screens/Home.yaml'))).resolves.toBeUndefined();
+    await expect(fs.access(path.join(root, 'screens/OrphanA.yaml'))).rejects.toMatchObject({
+      code: 'ENOENT',
+    });
+    await expect(fs.access(path.join(root, 'screens/OrphanB.yaml'))).rejects.toMatchObject({
+      code: 'ENOENT',
+    });
+  });
+
+  it('removes uninvoked API definitions without changing invoked APIs', async () => {
+    const root = await makeProject();
+    await write(
+      root,
+      'screens/Home.yaml',
+      `API:
+  fetchStatus:
+    url: https://example.test/status
+  orphanRequest:
+    url: https://example.test/orphan
+View:
+  onLoad:
+    invokeAPI:
+      name: fetchStatus
+`
+    );
+
+    const result = await analyzeProject({ project: root, fix: true });
+    const screen = await fs.readFile(path.join(root, 'screens/Home.yaml'), 'utf8');
+
+    expect(result.fixesApplied?.unusedApisRemoved).toBe(1);
+    expect(screen).toContain('fetchStatus:');
+    expect(screen).not.toContain('orphanRequest:');
+    expect(result.report.findings.some((finding) => finding.ruleId === 'api/unused')).toBe(false);
+  });
+
+  it('removes unused local widgets and actions while preserving definitions used by the screen', async () => {
+    const root = await makeProject();
+    await write(
+      root,
+      'screens/Home.yaml',
+      `UnusedTile:
+  body:
+    Text:
+      text: unused
+UsedTile:
+  body:
+    Text:
+      text: used
+Action:
+  UnusedAction:
+    body: |
+      console.log('unused');
+  UsedAction:
+    body: |
+      console.log('used');
+View:
+  body:
+    Column:
+      children:
+        - UsedTile: {}
+        - Button:
+            onTap:
+              executeAction:
+                name: UsedAction
+`
+    );
+
+    const result = await analyzeProject({ project: root, fix: true });
+    const screen = await fs.readFile(path.join(root, 'screens/Home.yaml'), 'utf8');
+
+    expect(result.fixesApplied?.localWidgetsRemoved).toBe(1);
+    expect(result.fixesApplied?.localActionsRemoved).toBe(1);
+    expect(screen).not.toContain('UnusedTile:');
+    expect(screen).not.toContain('UnusedAction:');
+    expect(screen).toContain('UsedTile:');
+    expect(screen).toContain('UsedAction:');
+    expect(result.report.findings.some((finding) => finding.ruleId.endsWith('/local-unused'))).toBe(
+      false
+    );
+  });
+
+  it('preserves local Carousel indicator widgets referenced by indicator properties', async () => {
+    const root = await makeProject();
+    await write(
+      root,
+      'screens/Home.yaml',
+      `SelectedIndicator:
+  body:
+    Text:
+      text: selected
+UnselectedIndicator:
+  body:
+    Text:
+      text: unselected
+View:
+  body:
+    Carousel:
+      styles:
+        indicatorType: custom
+        indicatorWidget: UnselectedIndicator
+        selectedIndicatorWidget: SelectedIndicator
+`
+    );
+
+    const result = await analyzeProject({ project: root, fix: true });
+    const screen = await fs.readFile(path.join(root, 'screens/Home.yaml'), 'utf8');
+
+    expect(result.fixesApplied?.localWidgetsRemoved ?? 0).toBe(0);
+    expect(screen).toContain('SelectedIndicator:');
+    expect(screen).toContain('UnselectedIndicator:');
+    expect(result.report.findings.some((finding) => finding.ruleId === 'widget/local-unused')).toBe(
+      false
+    );
+  });
+
+  it('keeps screen APIs invoked by widgets used directly or through nested widgets', async () => {
+    const root = await makeProject();
+    await write(
+      root,
+      'screens/Home.yaml',
+      `API:
+  createNewPrediction:
+    url: https://example.test/prediction
+View:
+  body:
+    Column:
+      children:
+        - PredictionTile: {}
+`
+    );
+    await write(
+      root,
+      'widgets/PredictionTile.yaml',
+      `Widget:
+  body:
+    Column:
+      children:
+        - PredictionButton: {}
+`
+    );
+    await write(
+      root,
+      'widgets/PredictionButton.yaml',
+      `Widget:
+  body:
+    Button:
+      onTap:
+        invokeAPI:
+          name: createNewPrediction
+`
+    );
+
+    const result = await analyzeProject({ project: root, fix: true });
+    const screen = await fs.readFile(path.join(root, 'screens/Home.yaml'), 'utf8');
+
+    expect(result.fixesApplied?.unusedApisRemoved ?? 0).toBe(0);
+    expect(screen).toContain('createNewPrediction:');
+    expect(
+      result.report.findings.some(
+        (finding) =>
+          finding.ruleId === 'api/unused' && finding.message.includes('createNewPrediction')
+      )
+    ).toBe(false);
+  });
+
+  it('counts null-valued widget tags as local widget uses and preserves their screen routes', async () => {
+    const root = await makeProject();
+    await write(root, 'screens/Destination.yaml', 'View: {}\n');
+    await write(
+      root,
+      'screens/Home.yaml',
+      `UsedTile:
+  body:
+    Button:
+      onTap:
+        navigateScreen:
+          name: Destination
+UnusedTile:
+  body:
+    Text:
+      text: unused
+View:
+  body:
+    Column:
+      children:
+        - LoadingContainer:
+            widget:
+              UsedTile:
+`
+    );
+
+    const result = await analyzeProject({ project: root, fix: true });
+    const screen = await fs.readFile(path.join(root, 'screens/Home.yaml'), 'utf8');
+
+    expect(screen).toContain('UsedTile:');
+    expect(screen).not.toContain('UnusedTile:');
+    await expect(fs.access(path.join(root, 'screens/Destination.yaml'))).resolves.toBeUndefined();
+    expect(
+      result.report.findings.some(
+        (finding) => finding.ruleId === 'screen/unused' && finding.file.endsWith('Destination.yaml')
+      )
+    ).toBe(false);
+  });
+
+  it('preserves a local widget selected by a Conditional widget branch', async () => {
+    const root = await makeProject();
+    await write(
+      root,
+      'screens/Home.yaml',
+      `LatestActivity:
+  body:
+    Column:
+      children:
+        - Text:
+            text: latest activity
+UnusedActivity:
+  body:
+    Text:
+      text: unused
+View:
+  body:
+    Conditional:
+      conditions:
+        - if: ${'${'}player != null}
+          widget:
+            LatestActivity:
+`
+    );
+
+    const result = await analyzeProject({ project: root, fix: true });
+    const screen = await fs.readFile(path.join(root, 'screens/Home.yaml'), 'utf8');
+
+    expect(screen).toContain('LatestActivity:');
+    expect(screen).not.toContain('UnusedActivity:');
+    expect(
+      result.report.findings.some(
+        (finding) =>
+          finding.ruleId === 'widget/local-unused' && finding.message.includes('LatestActivity')
+      )
+    ).toBe(false);
+  });
+
+  it('counts scalar widget names in children lists as widget references', async () => {
+    const root = await makeProject();
+    await write(
+      root,
+      'screens/Home.yaml',
+      `UsedTile:
+  body:
+    Text:
+      text: used
+View:
+  body:
+    Column:
+      children:
+        - UsedTile
+`
+    );
+
+    const result = await analyzeProject({ project: root, fix: true });
+    const screen = await fs.readFile(path.join(root, 'screens/Home.yaml'), 'utf8');
+
+    expect(result.fixesApplied?.localWidgetsRemoved).toBeUndefined();
+    expect(screen).toContain('UsedTile:');
+    expect(screen).toContain('- UsedTile');
+  });
+
+  it('preserves local widgets referenced as scalar children in nested screen layouts', async () => {
+    const root = await makeProject();
+    await write(
+      root,
+      'screens/Home.yaml',
+      `PreviousButton:
+  body:
+    Image:
+      source: previous.svg
+NextButton:
+  body:
+    Image:
+      source: next.svg
+View:
+  body:
+    Carousel:
+      item-template:
+        template:
+          Row:
+            children:
+              - Column:
+                  children:
+                    - PreviousButton
+              - Column:
+                  children:
+                    - NextButton
+`
+    );
+
+    const result = await analyzeProject({ project: root, fix: true });
+    const screen = await fs.readFile(path.join(root, 'screens/Home.yaml'), 'utf8');
+
+    expect(result.fixesApplied?.localWidgetsRemoved ?? 0).toBe(0);
+    expect(screen).toContain('PreviousButton:');
+    expect(screen).toContain('NextButton:');
+    expect(result.report.findings.some((finding) => finding.ruleId === 'widget/local-unused')).toBe(
+      false
+    );
+  });
+
+  it('removes unused API inputs from definitions and invokeAPI call sites', async () => {
+    const root = await makeProject();
+    await write(
+      root,
+      'screens/Home.yaml',
+      `API:
+  fetchStatus:
+    inputs:
+      unusedParameter: string
+    url: https://example.test/status
+View:
+  onLoad:
+    invokeAPI:
+      name: fetchStatus
+      inputs:
+        unusedParameter: unused
+`
+    );
+
+    const result = await analyzeProject({ project: root, fix: true });
+    const screen = await fs.readFile(path.join(root, 'screens/Home.yaml'), 'utf8');
+
+    expect(result.fixesApplied?.unusedInputsRemoved).toBe(2);
+    expect(screen).not.toContain('unusedParameter');
+    expect(screen).not.toMatch(/\n\s+inputs:\s*\n/);
+    expect(result.report.findings.some((finding) => finding.ruleId === 'input/unused')).toBe(false);
+  });
+
+  it('keeps API inputs referenced as identifiers in executeCode bodies', async () => {
+    const root = await makeProject();
+    await write(
+      root,
+      'screens/Home.yaml',
+      `API:
+  login:
+    inputs:
+      - apiUrl
+      - isRetry
+      - skipDeviceCredentialsSetup
+    url: ${'${'}apiUrl}
+    onError:
+      executeConditionalAction:
+        conditions:
+          - if: ${'${'}isRetry === true || skipDeviceCredentialsSetup === true}
+            action:
+              executeCode:
+                body: |
+                  console.log("retry=" + isRetry + ", skip=" + skipDeviceCredentialsSetup);
+View:
+  onLoad:
+    invokeAPI:
+      name: login
+      inputs:
+        apiUrl: https://example.test/login
+        isRetry: true
+        skipDeviceCredentialsSetup: true
+`
+    );
+
+    const result = await analyzeProject({ project: root, fix: true });
+    const screen = await fs.readFile(path.join(root, 'screens/Home.yaml'), 'utf8');
+
+    expect(result.report.findings.some((finding) => finding.ruleId === 'input/unused')).toBe(false);
+    expect(screen).toContain('isRetry');
+    expect(screen).toContain('skipDeviceCredentialsSetup');
+  });
+
+  it('keeps API inputs referenced as identifiers in response callbacks', async () => {
+    const root = await makeProject();
+    await write(
+      root,
+      'screens/Home.yaml',
+      `API:
+  startPing:
+    inputs: [hostname, order]
+    url: https://example.test/ping
+    onResponse: |
+      response.body.hostname = hostname;
+      response.body.order = order;
+View:
+  onLoad:
+    invokeAPI:
+      name: startPing
+      inputs:
+        hostname: example.test
+        order: 1
+`
+    );
+
+    const result = await analyzeProject({ project: root, fix: true });
+    const screen = await fs.readFile(path.join(root, 'screens/Home.yaml'), 'utf8');
+
+    expect(result.report.findings.some((finding) => finding.ruleId === 'input/unused')).toBe(false);
+    expect(screen).toContain('inputs: [hostname, order]');
+    expect(screen).toContain('order: 1');
+  });
+
+  it('keeps API inputs used in response loops and forwarded to another API', async () => {
+    const root = await makeProject();
+    await write(
+      root,
+      'screens/Home.yaml',
+      `API:
+  getTeams:
+    inputs:
+      - teamIdToQuery
+    url: https://example.test/teams
+    onResponse: |-
+      var selectedTeams = response.body.teams || [];
+      for (var i = 0; i < selectedTeams.length; i++) {
+        if (selectedTeams[i].id === teamIdToQuery) {
+          ensemble.invokeAPI("getTeamMatches", {
+            "teamId": teamIdToQuery
+          });
+          break;
+        }
+      }
+View:
+  onLoad:
+    invokeAPI:
+      name: getTeams
+      inputs:
+        teamIdToQuery: 42
+`
+    );
+
+    const result = await analyzeProject({ project: root, fix: true });
+    const screen = await fs.readFile(path.join(root, 'screens/Home.yaml'), 'utf8');
+
+    expect(result.report.findings.some((finding) => finding.ruleId === 'input/unused')).toBe(false);
+    expect(screen).toContain('- teamIdToQuery');
+    expect(screen).toContain('"teamId": teamIdToQuery');
+    expect(screen).toContain('teamIdToQuery: 42');
+  });
+
+  it('removes unused assets while preserving referenced assets', async () => {
+    const root = await makeProject();
+    await write(root, 'assets/used.png', 'used');
+    await write(root, 'assets/dead.svg', '<svg/>');
+    await write(
+      root,
+      'screens/Home.yaml',
+      `View:
+  body:
+    Image:
+      source: used
+`
+    );
+
+    const result = await analyzeProject({ project: root, fix: true });
+
+    expect(result.fixesApplied?.unusedAssetsRemoved).toBe(1);
+    await expect(fs.access(path.join(root, 'assets/used.png'))).resolves.toBeUndefined();
+    await expect(fs.access(path.join(root, 'assets/dead.svg'))).rejects.toMatchObject({
+      code: 'ENOENT',
+    });
+  });
+
+  it('preserves assets when the app uses a dynamic asset expression', async () => {
+    const root = await makeProject();
+    await write(root, 'assets/hero.png', 'hero');
+    await write(root, 'assets/footer.svg', '<svg/>');
+    await write(
+      root,
+      'screens/Home.yaml',
+      `View:
+  body:
+    Image:
+      source: ${'${'}assetName}
+`
+    );
+
+    const result = await analyzeProject({ project: root, fix: true });
+
+    expect(result.fixesApplied?.unusedAssetsRemoved).toBeUndefined();
+    await expect(fs.access(path.join(root, 'assets/hero.png'))).resolves.toBeUndefined();
+    await expect(fs.access(path.join(root, 'assets/footer.svg'))).resolves.toBeUndefined();
+    expect(result.report.findings.some((finding) => finding.ruleId === 'asset/unused')).toBe(false);
+  });
+
+  it('cascades unused screen cleanup to its widgets, assets, and translations', async () => {
+    const root = await makeProject();
+    await write(root, '.manifest.json', JSON.stringify({ languages: ['en', 'nl'] }));
+    await write(root, 'screens/Home.yaml', 'View: {}\n');
+    await write(
+      root,
+      'screens/Orphan.yaml',
+      `View:
+  body:
+    Column:
+      children:
+        - OrphanTile: {}
+        - Image:
+            source: orphan_art
+        - Text:
+            text: r@orphan.message
+`
+    );
+    await write(
+      root,
+      'widgets/OrphanTile.yaml',
+      'Widget:\n  body:\n    Text:\n      text: r@widget.only\n'
+    );
+    await write(root, 'assets/orphan-art.png', 'orphan');
+    await write(
+      root,
+      'translations/en.yaml',
+      'orphan:\n  message: Orphan\nwidget:\n  only: Widget\n'
+    );
+    await write(
+      root,
+      'translations/nl.yaml',
+      'orphan:\n  message: Wees\nwidget:\n  only: Widget\n'
+    );
+
+    const result = await analyzeProject({ project: root, fix: true });
+
+    expect(result.fixesApplied?.unusedScreensRemoved).toBe(1);
+    expect(result.fixesApplied?.unusedWidgetsRemoved).toBe(1);
+    expect(result.fixesApplied?.unusedAssetsRemoved).toBe(1);
+    await expect(fs.access(path.join(root, 'screens/Orphan.yaml'))).rejects.toMatchObject({
+      code: 'ENOENT',
+    });
+    await expect(fs.access(path.join(root, 'widgets/OrphanTile.yaml'))).rejects.toMatchObject({
+      code: 'ENOENT',
+    });
+    await expect(fs.access(path.join(root, 'assets/orphan-art.png'))).rejects.toMatchObject({
+      code: 'ENOENT',
+    });
+    expect((await fs.readFile(path.join(root, 'translations/en.yaml'), 'utf8')).trim()).toBe('');
+    expect((await fs.readFile(path.join(root, 'translations/nl.yaml'), 'utf8')).trim()).toBe('');
   });
 
   it('preserves app homes configured per environment when deleting unused screens', async () => {
@@ -1096,6 +1658,36 @@ Widget:
       .filter((finding) => finding.ruleId === 'screen/unused')
       .map((finding) => path.basename(finding.file, path.extname(finding.file)));
     expect(unusedScreens).toEqual(['ScreenUnused']);
+  });
+
+  it('keeps screens whose names are passed through helpers before navigation', async () => {
+    const root = await makeProject();
+    await write(root, 'screens/DeferredDestination.yaml', 'View: {}\n');
+    await write(
+      root,
+      'screens/Launcher.yaml',
+      `Global: |
+  function deferNavigation(target) {
+    ensemble.storage.pendingTarget = target;
+  }
+View:
+  body:
+    Button:
+      onTap:
+        executeCode:
+          body: |
+            deferNavigation("DeferredDestination");
+`
+    );
+
+    const { report } = await analyzeProject({ project: root });
+
+    expect(
+      report.findings.some(
+        (finding) =>
+          finding.ruleId === 'screen/unused' && finding.file.endsWith('/DeferredDestination.yaml')
+      )
+    ).toBe(false);
   });
 
   it('traces generically named screen inputs through multiple screens to a navigation sink', async () => {

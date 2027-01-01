@@ -54,6 +54,10 @@ export interface AnalyzeResult {
     unusedInputsRemoved?: number;
     invalidInputsRemoved?: number;
     invalidJavaScriptEscapesRemoved?: number;
+    unusedApisRemoved?: number;
+    localWidgetsRemoved?: number;
+    localActionsRemoved?: number;
+    unusedAssetsRemoved?: number;
     unusedTranslationKeysRemoved?: number;
     unusedWidgetsRemoved?: number;
     unusedScreensRemoved?: number;

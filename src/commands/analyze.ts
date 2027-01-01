@@ -46,7 +46,7 @@ export async function analyzeCommand(options: AnalyzeOptions): Promise<void> {
     if (fixesApplied) {
       if (fixesApplied.unusedInputsRemoved)
         process.stderr.write(
-          `ensemble analyze: removed ${fixesApplied.unusedInputsRemoved} unused widget or action input${fixesApplied.unusedInputsRemoved === 1 ? '' : 's'}.\n`
+          `ensemble analyze: removed ${fixesApplied.unusedInputsRemoved} unused API input declaration or call argument${fixesApplied.unusedInputsRemoved === 1 ? '' : 's'}.\n`
         );
       if (fixesApplied.invalidInputsRemoved)
         process.stderr.write(
@@ -55,6 +55,22 @@ export async function analyzeCommand(options: AnalyzeOptions): Promise<void> {
       if (fixesApplied.invalidJavaScriptEscapesRemoved)
         process.stderr.write(
           `ensemble analyze: corrected ${fixesApplied.invalidJavaScriptEscapesRemoved} invalid JavaScript escape${fixesApplied.invalidJavaScriptEscapesRemoved === 1 ? '' : 's'}.\n`
+        );
+      if (fixesApplied.unusedApisRemoved)
+        process.stderr.write(
+          `ensemble analyze: removed ${fixesApplied.unusedApisRemoved} unused API definition${fixesApplied.unusedApisRemoved === 1 ? '' : 's'}.\n`
+        );
+      if (fixesApplied.localWidgetsRemoved)
+        process.stderr.write(
+          `ensemble analyze: removed ${fixesApplied.localWidgetsRemoved} unused local widget${fixesApplied.localWidgetsRemoved === 1 ? '' : 's'}.\n`
+        );
+      if (fixesApplied.localActionsRemoved)
+        process.stderr.write(
+          `ensemble analyze: removed ${fixesApplied.localActionsRemoved} unused local action${fixesApplied.localActionsRemoved === 1 ? '' : 's'}.\n`
+        );
+      if (fixesApplied.unusedAssetsRemoved)
+        process.stderr.write(
+          `ensemble analyze: removed ${fixesApplied.unusedAssetsRemoved} unused asset${fixesApplied.unusedAssetsRemoved === 1 ? '' : 's'}.\n`
         );
       if (fixesApplied.count)
         process.stderr.write(
