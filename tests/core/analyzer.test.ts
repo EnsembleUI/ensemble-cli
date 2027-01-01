@@ -812,6 +812,32 @@ View:
     });
   });
 
+  it('accepts inline SVG image sources while reporting missing asset files', async () => {
+    const root = await makeProject();
+    await write(root, 'screens/Home.yaml', 'View: {}\n');
+    await write(
+      root,
+      'widgets/Arrow.yaml',
+      `Widget:
+  body:
+    Column:
+      children:
+        - Image:
+            source: '<svg xmlns="http://www.w3.org/2000/svg"><path d="M0 0"/></svg>'
+        - Image:
+            source: |
+              <?xml version="1.0"?>
+              <svg viewBox="0 0 10 10"><path d="M0 0"/></svg>
+        - Image:
+            source: assets/missing.svg
+`
+    );
+    const { report } = await analyzeProject({ project: root });
+    const missing = report.findings.filter((finding) => finding.ruleId === 'reference/missing');
+    expect(missing).toHaveLength(1);
+    expect(missing[0]?.message).toContain('assets/missing.svg');
+  });
+
   it('resolves assets referenced through environment aliases and inline SVG registries', async () => {
     const root = await makeProject();
     await write(root, 'assets/play-tv.svg', '<svg/>\n');
@@ -855,6 +881,36 @@ View:
     expect(unusedAssets.some((message) => message.includes('loading-dark.json'))).toBe(false);
     expect(unusedAssets.some((message) => message.includes('home-app-icon.png'))).toBe(false);
     expect(unusedAssets.some((message) => message.includes('unused.svg'))).toBe(true);
+  });
+
+  it('treats analytics action values as data and still checks action references', async () => {
+    const root = await makeProject();
+    await write(
+      root,
+      'screens/Home.yaml',
+      `View:
+  onLoad:
+    executeActionGroup:
+      actions:
+        - logEvent:
+            name: favorites_updated
+            parameters:
+              action: added
+        - logEvent:
+            parameters:
+              action: removed
+        - executeAction:
+            name: missingAction
+`
+    );
+    const { report } = await analyzeProject({ project: root });
+    const missing = report.findings.filter((finding) => finding.ruleId === 'reference/missing');
+    expect(
+      missing.some(
+        (finding) => finding.message.includes('"added"') || finding.message.includes('"removed"')
+      )
+    ).toBe(false);
+    expect(missing.some((finding) => finding.message.includes('"missingAction"'))).toBe(true);
   });
 
   it('does not interpret action or source values inside inputs as resource references', async () => {

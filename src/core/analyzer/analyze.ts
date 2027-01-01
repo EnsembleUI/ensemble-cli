@@ -80,6 +80,13 @@ const STATIC_REFERENCE_KEYS = new Map<string, string>([
   ['image', 'assets'],
   ['source', 'assets'],
 ]);
+
+// Image sources may contain SVG markup directly instead of an asset path.
+function isInlineSvg(value: string): boolean {
+  return /^\s*(?:<\?xml[\s\S]*?\?>\s*)?(?:<!--[\s\S]*?-->\s*)*(?:<!DOCTYPE\s+svg\b[^>]*>\s*)?<svg(?=[\s/>])/i.test(
+    value
+  );
+}
 const JS_KEYS = new Set([
   'javascript',
   'runjavascript',
@@ -627,9 +634,16 @@ async function analyzeProjectPass(
       values.push(located);
       const key = located.key?.toLowerCase();
       const value = located.value;
+      // "action" is also a data field in analytics and API payloads. Only
+      // interpret a scalar as an action reference in a conditional action.
+      const conditionalAction =
+        key === 'action' &&
+        located.path[located.path.length - 3]?.toLowerCase() === 'conditions' &&
+        located.path.some((part) => part.toLowerCase() === 'executeconditionalaction');
       if (
         key &&
         STATIC_REFERENCE_KEYS.has(key) &&
+        (key !== 'action' || conditionalAction) &&
         !(
           located.path.some((part) => part.toLowerCase() === 'inputs') &&
           ['action', 'source'].includes(key)
@@ -1288,6 +1302,7 @@ async function analyzeProjectPass(
     if (ref.kind === 'actions' && localActionsByFile.get(ref.file.path)?.has(normName(ref.name)))
       continue;
     if (ref.kind === 'assets') {
+      if (isInlineSvg(ref.name)) continue;
       const assetName = ref.name.replace(/^assets\//i, '').replace(/^\//, '');
       if (/^(?:https?:|data:|cdn:)/i.test(assetName) || /\$\{/.test(assetName)) continue;
       if (
