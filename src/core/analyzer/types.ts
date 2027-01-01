@@ -52,6 +52,10 @@ export interface AnalyzeResult {
   fixesApplied?: {
     count: number;
     simpleJavaScriptFixes?: number;
+    sharedFunctionsExtracted?: number;
+    sharedFunctionsRenamed?: number;
+    sharedGlobalParametersRemoved?: number;
+    widgetApisMoved?: number;
     unusedJavaScriptFunctionsRemoved?: number;
     unusedInputsRemoved?: number;
     invalidInputsRemoved?: number;

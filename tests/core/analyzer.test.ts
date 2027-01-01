@@ -360,7 +360,7 @@ View:
     );
   });
 
-  it('keeps screen APIs invoked by widgets used directly or through nested widgets', async () => {
+  it('moves a screen API invoked only by a nested widget without deleting it', async () => {
     const root = await makeProject();
     await write(
       root,
@@ -401,11 +401,64 @@ View:
     const screen = await fs.readFile(path.join(root, 'screens/Home.yaml'), 'utf8');
 
     expect(result.fixesApplied?.unusedApisRemoved ?? 0).toBe(0);
-    expect(screen).toContain('createNewPrediction:');
+    expect(result.fixesApplied?.widgetApisMoved).toBe(1);
+    expect(screen).not.toContain('createNewPrediction:');
+    expect(await fs.readFile(path.join(root, 'widgets/PredictionButton.yaml'), 'utf8')).toContain(
+      'createNewPrediction:'
+    );
     expect(
       result.report.findings.some(
         (finding) =>
           finding.ruleId === 'api/unused' && finding.message.includes('createNewPrediction')
+      )
+    ).toBe(false);
+  });
+
+  it('preserves screen APIs referenced by widgets even when the render graph is incomplete', async () => {
+    const root = await makeProject();
+    await write(
+      root,
+      'screens/Home.yaml',
+      `API:
+  postMatchPrediction:
+    url: https://example.test/prediction
+View:
+  body:
+    Button:
+      onTap:
+        navigateScreen:
+          name: Other
+`
+    );
+    await write(
+      root,
+      'screens/Other.yaml',
+      `View:
+  body:
+    Column:
+      children:
+        - PredictionButton: {}
+`
+    );
+    await write(
+      root,
+      'widgets/PredictionButton.yaml',
+      `Widget:
+  body:
+    Button:
+      onTap:
+        invokeAPI:
+          name: postMatchPrediction
+`
+    );
+    const result = await analyzeProject({ project: root, fix: true });
+    expect(await fs.readFile(path.join(root, 'screens/Home.yaml'), 'utf8')).toContain(
+      'postMatchPrediction:'
+    );
+    expect(
+      result.report.findings.some(
+        (finding) =>
+          finding.ruleId === 'api/unused' && finding.message.includes('postMatchPrediction')
       )
     ).toBe(false);
   });

@@ -3,6 +3,12 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { isMap, isSeq, type Node, type Pair } from 'yaml';
 import { fixMissingTranslations } from './translations.js';
+import { buildWidgetFilesByScreen, moveWidgetOwnedApis } from './apiOwnership.js';
+import {
+  extractSharedCode,
+  removeRedundantGlobalParameters,
+  renameLegacySharedFunctions,
+} from './sharedCode.js';
 import {
   applyRuleConfig,
   nodeAtPath,
@@ -285,7 +291,9 @@ function stableFingerprint(ruleId: string, file: string, context: string): strin
 
 async function analyzeProjectPass(
   options: AnalyzeOptions,
-  attemptTranslations = true
+  attemptTranslations = true,
+  processSharedCode = true,
+  processApiOwnership = true
 ): Promise<AnalyzeResult> {
   const root = path.resolve(options.project ?? process.cwd());
   const configPath = path.resolve(root, options.config ?? '.ensemble-analyze.json');
@@ -333,6 +341,40 @@ async function analyzeProjectPass(
     });
   };
   const files = await parseSources(rawSources, add);
+  if (options.fix && processSharedCode) {
+    const renamed = applyRuleConfig('javascript/duplicate', 'info', config)
+      ? await renameLegacySharedFunctions(root, files)
+      : 0;
+    if (renamed) {
+      const result = await analyzeProjectPass(options, attemptTranslations, true);
+      return {
+        ...result,
+        fixesApplied: { count: 0, ...result.fixesApplied, sharedFunctionsRenamed: renamed },
+      };
+    }
+    const removedParameters = applyRuleConfig('javascript/duplicate', 'info', config)
+      ? await removeRedundantGlobalParameters(root, files)
+      : 0;
+    if (removedParameters) {
+      const result = await analyzeProjectPass(options, attemptTranslations, true);
+      return {
+        ...result,
+        fixesApplied: {
+          count: 0,
+          ...result.fixesApplied,
+          sharedGlobalParametersRemoved: removedParameters,
+        },
+      };
+    }
+    const extracted = await extractSharedCode(root, files, config);
+    if (extracted) {
+      const result = await analyzeProjectPass(options, attemptTranslations, false);
+      return {
+        ...result,
+        fixesApplied: { count: 0, ...result.fixesApplied, sharedFunctionsExtracted: extracted },
+      };
+    }
+  }
   const resources: Resource[] = [];
   const references: Ref[] = [];
   const inlineSvgNames = new Set<string>();
@@ -1358,6 +1400,45 @@ async function analyzeProjectPass(
         }
     }
 
+  const widgetFilesByScreen = buildWidgetFilesByScreen(resources, references);
+  if (processApiOwnership && applyRuleConfig('api/ownership', 'info', config)) {
+    const moved = await moveWidgetOwnedApis(
+      files,
+      resources,
+      references,
+      values,
+      scriptSources,
+      widgetFilesByScreen,
+      !!options.fix,
+      (file, name, widget, offset) => {
+        const location = pos(file, offset);
+        if (
+          suppressionsFor(file).some(
+            (rule) =>
+              (rule.rule === '*' || rule.rule === 'api/ownership') &&
+              (rule.file || rule.line === location.line)
+          )
+        )
+          return false;
+        add(
+          'api/ownership',
+          'info',
+          `API "${name}" is used only by widget "${widget.path}" and can be moved there.`,
+          location,
+          `api-ownership:${file.path}:${name}`
+        );
+        return true;
+      }
+    );
+    if (moved) {
+      const result = await analyzeProjectPass(options, attemptTranslations, false, false);
+      return {
+        ...result,
+        fixesApplied: { count: 0, ...result.fixesApplied, widgetApisMoved: moved },
+      };
+    }
+  }
+
   let unusedWidgetsRemoved = 0;
   let unusedScreensRemoved = 0;
   if (options.fix && applyRuleConfig('screen/unused', 'info', config)) {
@@ -1551,46 +1632,22 @@ async function analyzeProjectPass(
   const removedApiFindings = new Set<string>();
   const deletedApiRanges = new Map<string, Array<{ start: number; end: number }>>();
   const unusedApiDefinitions: typeof apiDefinitionList = [];
-  // Screen API definitions are visible to widgets rendered by that screen.
-  // Follow widget references transitively so an invocation in a nested widget
-  // keeps the owning screen's API alive during --fix.
-  const widgetFilesByScreen = new Map<string, Set<string>>();
-  const widgetResourcesByName = new Map<string, Resource[]>();
-  for (const resource of resources) {
-    if (resource.kind !== 'widgets') continue;
-    const name = normName(resource.name.split('/').pop() ?? resource.name);
-    const matches = widgetResourcesByName.get(name) ?? [];
-    matches.push(resource);
-    widgetResourcesByName.set(name, matches);
-  }
-  for (const screen of resources.filter((resource) => resource.kind === 'screens')) {
-    const reachable = new Set<string>();
-    const queue = references
-      .filter(
-        (reference) => reference.kind === 'widgets' && reference.file.path === screen.file.path
-      )
-      .flatMap(
-        (reference) =>
-          widgetResourcesByName.get(normName(reference.name.split('/').pop() ?? reference.name)) ??
-          []
-      );
-    for (let index = 0; index < queue.length; index++) {
-      const widget = queue[index]!;
-      if (reachable.has(widget.file.path)) continue;
-      reachable.add(widget.file.path);
-      for (const reference of references) {
-        if (reference.kind !== 'widgets' || reference.file.path !== widget.file.path) continue;
-        queue.push(
-          ...(widgetResourcesByName.get(
-            normName(reference.name.split('/').pop() ?? reference.name)
-          ) ?? [])
-        );
-      }
-    }
-    widgetFilesByScreen.set(screen.file.path, reachable);
-  }
+  // Widgets can execute against a screen's API context. A widget may be
+  // supplied dynamically or by a host, so an incomplete render graph is not
+  // sufficient evidence that a same-named screen API is safe to delete.
+  const widgetPaths = new Set(
+    resources
+      .filter((resource) => resource.kind === 'widgets')
+      .map((resource) => resource.file.path)
+  );
+  const widgetApiNames = new Set(
+    references
+      .filter((reference) => reference.kind === 'apis' && widgetPaths.has(reference.file.path))
+      .map((reference) => normName(reference.name))
+  );
   for (const declaration of apiDefinitionList) {
     if (deletedScreenFiles.has(declaration.file.path)) continue;
+    if (widgetApiNames.has(declaration.name)) continue;
     const reachableWidgets = widgetFilesByScreen.get(declaration.file.path) ?? new Set<string>();
     const importedScripts = new Set<string>();
     const owners = new Set([declaration.file.path, ...reachableWidgets]);

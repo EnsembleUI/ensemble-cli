@@ -44,6 +44,22 @@ export async function analyzeCommand(options: AnalyzeOptions): Promise<void> {
         : await analyzeProject(options);
     const { report, exitCode, fixesApplied, fixPlan } = result;
     if (fixesApplied) {
+      if (fixesApplied.widgetApisMoved)
+        process.stderr.write(
+          `ensemble analyze: moved ${fixesApplied.widgetApisMoved} widget-owned API definitions.\n`
+        );
+      if (fixesApplied.sharedGlobalParametersRemoved)
+        process.stderr.write(
+          `ensemble analyze: removed redundant ensemble parameters from ${fixesApplied.sharedGlobalParametersRemoved} shared handlers.\n`
+        );
+      if (fixesApplied.sharedFunctionsRenamed)
+        process.stderr.write(
+          `ensemble analyze: renamed ${fixesApplied.sharedFunctionsRenamed} shared functions.\n`
+        );
+      if (fixesApplied.sharedFunctionsExtracted)
+        process.stderr.write(
+          `ensemble analyze: extracted ${fixesApplied.sharedFunctionsExtracted} shared functions.\n`
+        );
       if (fixesApplied.unusedJavaScriptFunctionsRemoved)
         process.stderr.write(
           `ensemble analyze: removed ${fixesApplied.unusedJavaScriptFunctionsRemoved} unused JavaScript functions.\n`

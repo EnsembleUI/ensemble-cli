@@ -43,7 +43,10 @@ export async function removeUnusedJavaScriptFunctions(
   return count;
 }
 
-function yamlPairLineRange(source: string, pair: Pair): { start: number; end: number } | undefined {
+export function yamlPairLineRange(
+  source: string,
+  pair: Pair
+): { start: number; end: number } | undefined {
   const keyRange = pair.key && typeof pair.key === 'object' ? (pair.key as Node).range : undefined;
   if (!keyRange) return undefined;
   const start = source.lastIndexOf('\n', Math.max(0, keyRange[0] - 1)) + 1;
